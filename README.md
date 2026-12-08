@@ -361,3 +361,5 @@ The project is currently optimized for:
 - direct lakehouse landing (Parquet on S3 / Databricks Volumes) for Spark + dbt medallion pipelines without operating Kafka
 
 For BSC-style fast block intervals, the current architecture prioritizes stable realtime ingestion over maximum backfill throughput. The Go engine's `franz-go` + `queue_wait` adaptive scheduler keeps `ingestion_lag` bounded without manual per-chain tuning.
+
+> CI note: Go image built from root Dockerfile (golang:1.26-bookworm → distroless/static).
