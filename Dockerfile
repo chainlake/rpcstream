@@ -4,9 +4,11 @@ ARG GO_VERSION=1.26
 
 FROM golang:${GO_VERSION}-bookworm AS build
 WORKDIR /src
-# proxy.golang.org intermittently fails with HTTP/2 "stream error: INTERNAL_ERROR"
-# on constrained links; disabling HTTP/2 makes module download reliable.
-ENV GODEBUG=http2client=0
+# proxy.golang.org is blocked/slow behind the WG tunnel and intermittently
+# fails with HTTP/2 stream errors; goproxy.cn is fast from both CN and
+# overseas runners (Qiniu CDN). proxy.golang.org is kept as a fallback.
+ENV GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct \
+    GODEBUG=http2client=0
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
