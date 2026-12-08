@@ -49,8 +49,14 @@ jobs:
           push: true
           provenance: false
           sbom: false
+          # GitHub runners are overseas: proxy.golang.org is fastest here
+          # (goproxy.cn is for local CN builds via build-arg).
+          build-args: |
+            GOPROXY_URL=https://proxy.golang.org,direct
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=rpcstream
+          cache-to: type=gha,mode=max,scope=rpcstream
 
       - name: Prefect worker metadata
         id: meta-worker
@@ -69,8 +75,12 @@ jobs:
           push: true
           provenance: false
           sbom: false
+          build-args: |
+            GOPROXY_URL=https://proxy.golang.org,direct
           tags: ${{ steps.meta-worker.outputs.tags }}
           labels: ${{ steps.meta-worker.outputs.labels }}
+          cache-from: type=gha,scope=prefect-worker
+          cache-to: type=gha,mode=max,scope=prefect-worker
 
       - name: Publish pull instructions
         run: |

@@ -4,10 +4,12 @@ ARG GO_VERSION=1.26
 
 FROM golang:${GO_VERSION}-bookworm AS build
 WORKDIR /src
-# proxy.golang.org is blocked/slow behind the WG tunnel and intermittently
-# fails with HTTP/2 stream errors; goproxy.cn is fast from both CN and
-# overseas runners (Qiniu CDN). proxy.golang.org is kept as a fallback.
-ENV GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct \
+# GOPROXY is a build-arg so each environment picks its fastest mirror:
+#   CI (overseas):  proxy.golang.org,direct
+#   local (CN/WG):  goproxy.cn,direct   (proxy.golang.org is blocked by tunnel)
+# GODEBUG disables HTTP/2 to avoid proxy "stream error: INTERNAL_ERROR".
+ARG GOPROXY_URL=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY_URL} \
     GODEBUG=http2client=0
 COPY go.mod go.sum ./
 RUN go mod download

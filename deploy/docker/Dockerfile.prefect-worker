@@ -8,7 +8,8 @@ ARG PREFECT_IMAGE=prefecthq/prefect:3.9.6-python3.11
 
 FROM golang:${GO_VERSION}-bookworm AS gobuild
 WORKDIR /src
-ENV GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct \
+ARG GOPROXY_URL=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY_URL} \
     GODEBUG=http2client=0
 COPY go.mod go.sum ./
 RUN go mod download
