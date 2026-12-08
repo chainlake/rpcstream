@@ -147,8 +147,8 @@ func TestGoldenTracesIfPresent(t *testing.T) {
 }
 
 func TestHiveKeyGolden(t *testing.T) {
-	// Ensure HiveKey still matches expected layout used by sink
-	if HiveKey("raw", "bsc-mainnet", "log", 100, 199, time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)) != "raw/chain=bsc-mainnet/entity=log/event_date=2026-12-08/part-100-199.parquet" {
+	// Ensure HiveKey still matches expected layout used by sink (zero-padded 10 digits)
+	if HiveKey("raw", "bsc-mainnet", "log", 100, 199, time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)) != "raw/chain=bsc-mainnet/entity=log/event_date=2026-12-08/part-0000000100-0000000199.parquet" {
 		t.Fatalf("hive key mismatch")
 	}
 }

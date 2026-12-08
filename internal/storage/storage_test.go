@@ -67,7 +67,7 @@ func TestParquetRoundtrip(t *testing.T) {
 
 func TestHiveKey(t *testing.T) {
 	got := HiveKey("raw", "bsc-mainnet", "log", 100, 199, time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC))
-	want := "raw/chain=bsc-mainnet/entity=log/event_date=2026-12-08/part-100-199.parquet"
+	want := "raw/chain=bsc-mainnet/entity=log/event_date=2026-12-08/part-0000000100-0000000199.parquet"
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}

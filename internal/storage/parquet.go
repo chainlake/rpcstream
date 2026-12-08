@@ -171,10 +171,10 @@ func toString(v any) string {
 	return fmt.Sprintf("%v", v)
 }
 
-// HiveKey mirrors the Python object key layout.
+// HiveKey mirrors the Python object key layout (zero-padded 10 digits).
 func HiveKey(prefix, chainSlug, entity string, first, last int64, eventTime time.Time) string {
 	date := eventTime.UTC().Format("2006-01-02")
-	key := fmt.Sprintf("chain=%s/entity=%s/event_date=%s/part-%d-%d.parquet",
+	key := fmt.Sprintf("chain=%s/entity=%s/event_date=%s/part-%010d-%010d.parquet",
 		chainSlug, entity, date, first, last)
 	if prefix != "" {
 		key = prefix + "/" + key

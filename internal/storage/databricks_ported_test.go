@@ -17,7 +17,7 @@ func TestHiveKey_EmptyPrefixNoLeadingSlash(t *testing.T) {
 	if strings.HasPrefix(key, "/") {
 		t.Fatalf("HiveKey with empty prefix must not start with '/', got %q", key)
 	}
-	wantPrefix := "chain=ethereum-mainnet/entity=block/event_date=2025-12-29/part-100-100.parquet"
+	wantPrefix := "chain=ethereum-mainnet/entity=block/event_date=2025-12-29/part-0000000100-0000000100.parquet"
 	if key != wantPrefix {
 		t.Fatalf("HiveKey = %q, want %q", key, wantPrefix)
 	}
