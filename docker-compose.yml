@@ -253,6 +253,8 @@ services:
       GO_BINARY: /usr/local/bin/rpcstream
     volumes:
       - ./pipeline.yaml:/app/pipeline.yaml:ro
+      - ./prefect.yaml:/app/prefect.yaml:ro
+      - ./flows:/app/flows:ro
       - rpcstream-data:/app/data
     deploy:
       resources:
