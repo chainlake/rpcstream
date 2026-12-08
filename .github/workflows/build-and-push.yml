@@ -52,6 +52,26 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
+      - name: Prefect worker metadata
+        id: meta-worker
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ vars.ACR_REGISTRY }}/chainlake/rpcstream-prefect-worker
+          tags: |
+            type=sha,prefix=,format=short
+            type=raw,value=latest
+
+      - name: Build and push prefect-worker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.prefect-worker
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta-worker.outputs.tags }}
+          labels: ${{ steps.meta-worker.outputs.labels }}
+
       - name: Publish pull instructions
         run: |
           {
@@ -59,6 +79,7 @@ jobs:
             echo ""
             echo '```'
             echo "${{ steps.meta.outputs.tags }}" | tr ' ' '\n'
+            echo "${{ steps.meta-worker.outputs.tags }}" | tr ' ' '\n'
             echo '```'
             echo ""
             echo "On the VPS (one-time login, then pull on each release):"
@@ -66,6 +87,7 @@ jobs:
             echo '```bash'
             echo "docker login ${{ vars.ACR_REGISTRY }}"
             echo "RPCSTREAM_IMAGE=${{ vars.ACR_REGISTRY }}/chainlake/rpcstream:latest \\"
+            echo "PREFECT_WORKER_IMAGE=${{ vars.ACR_REGISTRY }}/chainlake/rpcstream-prefect-worker:latest \\"
             echo "  docker compose pull rpcstream && docker compose up -d rpcstream"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

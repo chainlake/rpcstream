@@ -224,7 +224,9 @@ services:
 
   prefect-worker:
     profiles: ["prefect"]
-    image: ${RPCSTREAM_IMAGE:-rpcstream:latest}
+    # Prefect (Python) + the Go rpcstream binary; the flow shells out to it.
+    # Build: deploy/docker/Dockerfile.prefect-worker
+    image: ${PREFECT_WORKER_IMAGE:-rpcstream-prefect-worker:latest}
     container_name: rpcstream-prefect-worker
     command: ["prefect", "worker", "start", "--pool", "clv001-process"]
     # Host networking like rpcstream: bridge MTU breaks TLS handshakes
@@ -245,9 +247,10 @@ services:
       DATABRICKS_HOST: ${DATABRICKS_HOST:-}
       DATABRICKS_TOKEN: ${DATABRICKS_TOKEN:-}
       ERPC_BASE_URL: ${ERPC_BASE_URL-http://clv001:30041}
-      S3_CHECKPOINT_PATH: /app/data/checkpoint-backfill.json
-      DATABRICKS_CHECKPOINT_PATH: /app/data/checkpoint-backfill.json
+      # Backfill uses a SEPARATE checkpoint so it never clobbers realtime.
+      CHECKPOINT_PATH: /app/data/checkpoint-backfill.json
       HEALTH_PORT: 0
+      GO_BINARY: /usr/local/bin/rpcstream
     volumes:
       - ./pipeline.yaml:/app/pipeline.yaml:ro
       - rpcstream-data:/app/data

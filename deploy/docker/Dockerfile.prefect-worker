@@ -1,0 +1,26 @@
+# syntax=docker/dockerfile:1
+# Prefect worker image = Prefect (Python) + the Go rpcstream binary.
+# The flow (flows/backfill.py) shells out to /usr/local/bin/rpcstream, so the
+# worker needs both. Build:
+#   docker build -f deploy/docker/Dockerfile.prefect-worker -t <acr>/chainlake/rpcstream-prefect-worker:latest .
+ARG GO_VERSION=1.26
+ARG PREFECT_IMAGE=prefecthq/prefect:3.9.6-python3.11
+
+FROM golang:${GO_VERSION}-bookworm AS gobuild
+WORKDIR /src
+ENV GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct \
+    GODEBUG=http2client=0
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/rpcstream ./cmd/rpcstream
+
+FROM ${PREFECT_IMAGE}
+COPY --from=gobuild /out/rpcstream /usr/local/bin/rpcstream
+COPY pipeline.yaml /app/pipeline.yaml
+COPY internal/config/profiles/chain_profiles.yaml /app/chain_profiles.yaml
+COPY flows /app/flows
+ENV PIPELINE_CONFIG=/app/pipeline.yaml \
+    CHAIN_PROFILES_PATH=/app/chain_profiles.yaml \
+    GO_BINARY=/usr/local/bin/rpcstream
+WORKDIR /app
