@@ -169,6 +169,12 @@ type Sink struct {
 	topicToEntity   map[string]string
 	startOnce       sync.Once
 	logger          Logger
+	// totalBuffered is the sum of rows across all entity buffers; it bounds
+	// peak RSS independently of flush_interval_sec. A long flush interval
+	// (databricks: 600s) would otherwise accumulate ~50 blocks x 4 entities
+	// x ~1000 map rows (~400MB) before the timer fires.
+	totalBuffered int
+	maxTotalRows  int
 }
 
 // Logger is the minimal interface for debug logging (mirrors internal/logger).
@@ -193,11 +199,20 @@ type SinkConfig struct {
 	CheckpointKey string
 	DLQTopic      string
 	Logger        Logger
+	// MaxTotalRows caps rows buffered across all entities (0 = default 50k).
+	MaxTotalRows int
 }
 
 func NewSink(cfg SinkConfig) *Sink {
 	if cfg.FlushMaxRows <= 0 {
 		cfg.FlushMaxRows = 500_000
+	}
+	// Hard cap on rows buffered across ALL entities, so memory stays bounded
+	// even when flush_interval_sec is long (databricks) and flush_max_rows is
+	// huge. 50k map rows ~= 100-150MB; flush early instead of OOMing.
+	maxTotal := cfg.MaxTotalRows
+	if maxTotal <= 0 {
+		maxTotal = 50_000
 	}
 	return &Sink{
 		name: cfg.Name, uploader: cfg.Uploader, chainSlug: cfg.ChainSlug,
@@ -205,7 +220,7 @@ func NewSink(cfg SinkConfig) *Sink {
 		flushMaxRows: cfg.FlushMaxRows, flushMaxBlock: cfg.FlushMaxBlock,
 		flushInterval: cfg.FlushInterval, checkpoint: cfg.Checkpoint,
 		checkpointID: cfg.CheckpointID, checkpointKey: cfg.CheckpointKey, dlqTopic: cfg.DLQTopic,
-		logger: cfg.Logger,
+		logger: cfg.Logger, maxTotalRows: maxTotal,
 	}
 }
 
@@ -258,6 +273,7 @@ func (s *Sink) sendEntity(topic string, rows []map[string]any) (sink.Waiter, err
 		buf = &entityBuffer{since: time.Now()}
 		s.buffers[entity] = buf
 	}
+	added := 0
 	for _, row := range rows {
 		if row == nil {
 			continue
@@ -277,9 +293,13 @@ func (s *Sink) sendEntity(topic string, rows []map[string]any) (sink.Waiter, err
 		}
 		buf.rows = append(buf.rows, row)
 		f.n++
+		added++
 	}
+	s.totalBuffered += added
+	total := s.totalBuffered
 	shouldFlush := len(buf.rows) >= s.flushMaxRows ||
-		(s.flushMaxBlock > 0 && buf.last-buf.first+1 >= s.flushMaxBlock)
+		(s.flushMaxBlock > 0 && buf.last-buf.first+1 >= s.flushMaxBlock) ||
+		(s.maxTotalRows > 0 && total >= s.maxTotalRows)
 	s.mu.Unlock()
 	// Acknowledge enqueue immediately so the engine never blocks on flush
 	// (mirror Python send()). Durability is enforced at checkpoint time:
@@ -335,8 +355,12 @@ func (s *Sink) FlushAll(ctx context.Context, only ...string) error {
 	for _, e := range entities {
 		if buf := s.buffers[e]; buf != nil && len(buf.rows) > 0 {
 			pending[e] = buf
+			s.totalBuffered -= len(buf.rows)
 			delete(s.buffers, e)
 		}
+	}
+	if s.totalBuffered < 0 {
+		s.totalBuffered = 0
 	}
 	s.mu.Unlock()
 	var firstErr error
