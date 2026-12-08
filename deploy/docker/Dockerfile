@@ -4,6 +4,10 @@ ARG GO_VERSION=1.26
 
 FROM golang:${GO_VERSION}-bookworm AS build
 WORKDIR /src
+# proxy.golang.org HTTP/2 stream errors (INTERNAL_ERROR) are common on
+# constrained links. Disable HTTP/2 and fall back between proxies.
+ENV GODEBUG=http2client=0 \
+    GOPROXY=https://proxy.golang.org,https://goproxy.cn,direct
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
