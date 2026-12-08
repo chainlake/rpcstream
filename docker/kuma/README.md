@@ -23,7 +23,7 @@
 ```bash
 ./scripts/kuma-setup.sh
 # → prints Push URL, e.g. http://localhost:3001/api/push/abc.../
-# add it to ~/chainlake-flow/.env:
+# add it to ~/rpcstream/.env:
 #   KUMA_PUSH_URL=http://localhost:3001/api/push/<token>
 docker compose --profile kuma up -d  # (re)create rpcstream to pick up the env
 ```

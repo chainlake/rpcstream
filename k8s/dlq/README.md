@@ -4,7 +4,7 @@ This directory contains Kubernetes manifests for DLQ operations.
 
 For DLQ semantics, statuses, retry vs replay behavior, and EOS rules, use:
 
-- [docs/dlq.md](/home/ubuntu/repos/chainlake-flow/docs/dlq.md:1)
+- [docs/dlq.md](docs/dlq.md:1)
 
 This README only covers Kubernetes deployment and execution.
 

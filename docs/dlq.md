@@ -1,6 +1,6 @@
 # DLQ
 
-`chainlake-flow` uses one unified DLQ topic:
+`rpcstream` uses one unified DLQ topic:
 
 - topic: `dlq.ingestion`
 

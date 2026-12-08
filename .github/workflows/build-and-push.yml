@@ -36,7 +36,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ vars.ACR_REGISTRY }}/chainlake/chainlake-rpcstream
+          images: ${{ vars.ACR_REGISTRY }}/chainlake/rpcstream
           tags: |
             type=sha,prefix=,format=short
             type=raw,value=latest
@@ -72,7 +72,7 @@ jobs:
             echo ""
             echo '```bash'
             echo "docker login ${{ vars.ACR_REGISTRY }}"
-            echo "RPCSTREAM_IMAGE=${{ vars.ACR_REGISTRY }}/chainlake/chainlake-rpcstream:latest \\"
+            echo "RPCSTREAM_IMAGE=${{ vars.ACR_REGISTRY }}/chainlake/rpcstream:latest \\"
             echo "  docker compose pull rpcstream && docker compose up -d rpcstream"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

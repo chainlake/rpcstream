@@ -30,7 +30,7 @@ spec:
         - name: aliyun-creds
       containers:
         - name: rpcstream
-          image: crpi-tzzdgvt2as7ll5cj.cn-shanghai.personal.cr.aliyuncs.com/chainlake/chainlake-flow:dev
+          image: crpi-tzzdgvt2as7ll5cj.cn-shanghai.personal.cr.aliyuncs.com/chainlake/rpcstream:dev
           imagePullPolicy: Always
 
           env:

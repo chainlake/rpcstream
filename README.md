@@ -31,7 +31,7 @@ Production runtime is **Go** (`go 1.26`, `291` tests, `16` packages). Verified l
 
 All measurements via `docker stats --no-stream` (0.5s interval, peak) and `docker images`, same `erpc :4000` (public RPC) and `SeaweedFS :9000`.
 
-| Metric | Python `chainlake-flow-rpcstream:latest` `python:3.11 + librdkafka + Rust` | Go `rpcstream-go:latest` `distroless/static` | Delta |
+| Metric | Python `rpcstream:latest` `python:3.11 + librdkafka + Rust` | Go `rpcstream-go:latest` `distroless/static` | Delta |
 |---|---|---|---|
 | **Image size** | 923 MB / 210 MB compressed | **52.8 MB / 12.5 MB** | **17x smaller** — faster `k8s` pull & `watchtower` update |
 | **Idle RSS** `run --from chainhead` waiting for head 10s | 94.8-95.4 MiB @ 0.6% CPU | **13.3-14.4 MiB @ 0.4% CPU** | **7x smaller** |
