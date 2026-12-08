@@ -297,6 +297,16 @@ func (r *Runner) processOne(ctx context.Context, cursor int64, gate chan struct{
 	if r.log != nil {
 		r.log.Info("engine.processed", "cursor", cursor, "rows", count,
 			"fetch_ms", round1(out.Timings.FetchMs), "total_ms", round1(float64(time.Since(t0).Microseconds())/1000.0))
+		// Detailed per-entity breakdown at debug level (mirrors Python per-entity engine.processed)
+		if r.log != nil && len(bundle) > 0 {
+			// Build entity -> count map for debug
+			entities := make(map[string]int)
+			for e, rows := range bundle {
+				entities[e] = len(rows)
+			}
+			r.log.Debug("engine.processed_detail", "cursor", cursor, "entities", entities,
+				"fetch_ms", round1(out.Timings.FetchMs), "rpc_ms", round1(out.Timings.RPCMs), "rpc_queue_ms", round1(out.Timings.RPCQueueMs))
+		}
 	}
 	return out
 }

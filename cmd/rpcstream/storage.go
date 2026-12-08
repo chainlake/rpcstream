@@ -23,6 +23,7 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 	scfg := storage.SinkConfig{
 		Name: rt.SinkType, ChainSlug: rt.NetworkLabel,
 		CheckpointID: cid, DLQTopic: rt.Topics.DLQ,
+		Logger: log,
 	}
 	if rt.SinkType == "parquet_s3" {
 		c := cfg.S3

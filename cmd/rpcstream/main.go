@@ -11,8 +11,11 @@ import (
 )
 
 var (
-	cfgPath  string
-	logLevel string
+	cfgPath    string
+	logLevel   string
+	fromFlag   string
+	toFlag     int64
+	entityFlag string
 )
 
 func main() {
@@ -26,16 +29,23 @@ func rootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "rpcstream",
 		Short: "RPC-native deterministic blockchain streaming engine (Go)",
-		Long: `rpcstream ingests EVM (and soon Sui) chain data over RPC and delivers
-it to Kafka / Parquet-on-S3 / Databricks Volumes with a contiguous
+		Long: `rpcstream ingests EVM chain data over RPC and delivers it to
+Kafka / Parquet-on-S3 / Databricks Volumes with a contiguous
 commit_watermark, gap-tolerant recovery and DLQ replay.
 
-Batch 1 ships: config validation, topic/plan inspection and the
-deterministic core contracts. Realtime/backfill execution lands in batch 2.`,
+Python-compatible CLI: rpcstream --from checkpoint (resume),
+rpcstream --from chainhead (ignore history), rpcstream --from N --to M (backfill).`,
 		SilenceUsage: true,
+		// Python-compatible: no subcommand = ingest (realtime or backfill).
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return runIngestFromRoot()
+		},
 	}
 	root.PersistentFlags().StringVar(&cfgPath, "config", "pipeline.yaml", "path to pipeline.yaml (PIPELINE_CONFIG env also honored)")
 	root.PersistentFlags().StringVar(&logLevel, "log-level", "", "override logLevel (debug|info|warn|error)")
+	root.Flags().StringVar(&fromFlag, "from", "", "start: checkpoint | chainhead | <cursor>")
+	root.Flags().Int64Var(&toFlag, "to", 0, "inclusive end cursor (enables bounded backfill)")
+	root.Flags().StringVar(&entityFlag, "entity", "", "comma-separated entity override")
 
 	root.AddCommand(configValidateCmd())
 	root.AddCommand(configPrintCmd())

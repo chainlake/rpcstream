@@ -168,6 +168,15 @@ type Sink struct {
 	dlqTopic        string
 	topicToEntity   map[string]string
 	startOnce       sync.Once
+	logger          Logger
+}
+
+// Logger is the minimal interface for debug logging (mirrors internal/logger).
+type Logger interface {
+	Debug(msg string, kv ...any)
+	Info(msg string, kv ...any)
+	Warn(msg string, kv ...any)
+	Error(msg string, kv ...any)
 }
 
 // SinkConfig mirrors the s3:/databricks: flush policy.
@@ -183,6 +192,7 @@ type SinkConfig struct {
 	CheckpointID  checkpoint.Identity
 	CheckpointKey string
 	DLQTopic      string
+	Logger        Logger
 }
 
 func NewSink(cfg SinkConfig) *Sink {
@@ -195,6 +205,7 @@ func NewSink(cfg SinkConfig) *Sink {
 		flushMaxRows: cfg.FlushMaxRows, flushMaxBlock: cfg.FlushMaxBlock,
 		flushInterval: cfg.FlushInterval, checkpoint: cfg.Checkpoint,
 		checkpointID: cfg.CheckpointID, checkpointKey: cfg.CheckpointKey, dlqTopic: cfg.DLQTopic,
+		logger: cfg.Logger,
 	}
 }
 
@@ -333,16 +344,28 @@ func (s *Sink) FlushAll(ctx context.Context, only ...string) error {
 		dlog("flush-entity-start", "entity", entity, "rows", len(buf.rows), "range", fmt.Sprintf("%d-%d", buf.first, buf.last))
 		body, err := EncodeRows(entity, buf.rows)
 		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("storage.encode_failed", "entity", entity, "error", err.Error())
+			}
 			firstErr = err
 			continue
 		}
 		key := HiveKey(s.prefix, s.chainSlug, entity, buf.first, buf.last, buf.since)
 		dlog("flush-put-start", "entity", entity, "bytes", len(body))
+		if s.logger != nil {
+			s.logger.Debug("storage.flushing", "entity", entity, "key", key, "rows", len(buf.rows), "bytes", len(body))
+		}
 		if err := s.uploader.Put(ctx, key, body); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("storage.flush_failed", "entity", entity, "key", key, "error", err.Error())
+			}
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
+		}
+		if s.logger != nil {
+			s.logger.Debug("storage.flushed", "entity", entity, "key", key, "rows", len(buf.rows), "bytes", len(body))
 		}
 		dlog("flush-entity-done", "entity", entity)
 	}

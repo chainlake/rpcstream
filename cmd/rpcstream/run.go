@@ -14,6 +14,7 @@ import (
 	"github.com/chainlake/rpcstream/internal/checkpoint"
 	"github.com/chainlake/rpcstream/internal/config"
 	"github.com/chainlake/rpcstream/internal/kafka"
+	"github.com/chainlake/rpcstream/internal/logger"
 	"github.com/chainlake/rpcstream/internal/planner"
 	"github.com/chainlake/rpcstream/internal/rpc"
 	"github.com/chainlake/rpcstream/internal/runner"
@@ -23,8 +24,10 @@ import (
 )
 
 type logIface interface {
+	Debug(string, ...any)
 	Info(string, ...any)
 	Warn(string, ...any)
+	Error(string, ...any)
 }
 
 func schedulerFromRT(rt *config.RuntimeConfig, cfg *config.PipelineConfig) *rpc.Scheduler {
@@ -200,10 +203,20 @@ func runCmd() *cobra.Command {
 			if sinkName != "" {
 				rt.SinkType = sinkName
 			}
+			if fromFlag != "" {
+				// Explicit --from overrides pipeline.yaml `from:`.
+				// checkpoint = resume from commit_watermark (断点续传),
+				// chainhead = ignore history, start at current head.
+				rt.StartCursor = fromFlag
+				if rt.EndCursor == nil {
+					rt.PipelineMode = "realtime"
+				}
+			}
 			return runRealtime(rt, log)
 		},
 	}
 	cmd.Flags().StringVar(&sinkName, "sink", "", "override sink (blackhole|kafka|parquet_s3)")
+	cmd.Flags().StringVar(&fromFlag, "from", "", "realtime start: checkpoint | chainhead | <cursor>")
 	return cmd
 }
 
@@ -360,6 +373,32 @@ func runBackfillCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&to, "to", 0, "end cursor inclusive (overrides pipeline.to)")
 	cmd.Flags().IntVar(&workers, "workers", 0, "override engine.concurrency")
 	return cmd
+}
+
+// runBackfillWithRT wires and executes a bounded backfill from root --from/--to.
+func runBackfillWithRT(rt *config.RuntimeConfig) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	cfg := mustCfg()
+	obsHandles, shutdownObs := setupObs(ctx, cfg, nilLoggerFromRT())
+	defer shutdownObs()
+	sched := schedulerFromRT(rt, cfg)
+	w, err := wireRunner(ctx, rt, cfg, nilLoggerFromRT(), sched)
+	if err != nil {
+		return err
+	}
+	w.runner.WithTracer(obsHandles.Tracer("rpcstream"))
+	return runBackfillRange(ctx, rt, sched, w.runner, w.wm, nilLoggerFromRT())
+}
+
+// nilLoggerFromRT returns a logger for the root ingest path.
+func nilLoggerFromRT() logIface {
+	cfg, _, log, err := loadCfg()
+	if err != nil {
+		return logger.New("rpcstream", "info")
+	}
+	_ = cfg
+	return log
 }
 
 func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, _ *rpc.Scheduler, r *runner.Runner, wm *watermark.Manager, log logIface) error {
