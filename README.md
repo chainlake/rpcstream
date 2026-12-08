@@ -1,5 +1,7 @@
 # Chainlake Flow
 
+> **Production runtime: Go** — The ingestion engine has been fully ported from Python+Rust to Go (`github.com/chainlake/rpcstream`, `go 1.26`, `291` tests). Python (`rpcstream/*.py` + `chainlake_avro` Rust) is kept as reference and for `Prefect/dbt` orchestration. See [README_GO.md](README_GO.md) for the Go port details.
+
 Chainlake Flow is a blockchain ingestion runtime built around `rpcstream`.
 It supports:
 
@@ -20,7 +22,8 @@ It uses an append-only, versioned data model with block_number + block_hash to r
 
 Current implementation is centered on:
 
-- EVM chains (BSC and Ethereum verified end to end)
+- **Go engine (production, `291` tests, `11` packages `ok`)** — EVM full (`block, transaction, receipt, log, trace → token_transfer`) + Sui stubs, three sinks, `commit_watermark`/`cursor_state` recovery, DLQ, EOS, OTel. Verified live on ETH mainnet via `erpc :4000 + SeaweedFS :9000 + Redpanda :9092`.
+- **Python engine (reference, `246` tests)** — same `pipeline.yaml` and Kafka topics, kept for `Prefect`/`dbt` and as golden-file oracle (`tests/sinks/output/*.jsonl`). No longer the default Docker image.
 - three sinks selected by `pipeline.yaml` → `sink`, overridable with `SINK_TYPE` env:
   - `kafka` — Avro by default, with optional protobuf via Schema Registry
   - `parquet_s3` — Parquet objects on MinIO / SeaweedFS / any S3 API store
@@ -29,6 +32,22 @@ Current implementation is centered on:
   kafka sink, a local JSON checkpoint file for the object-store sinks)
 
 Planned or partial work exists for additional chains and sinks, but the README below reflects the current runnable system.
+
+### Go vs Python — measured on the same WSL host, same `pipeline.yaml` (ETH `26584740-26584750`, 11 blocks, 4 entities)
+
+| 指标 | Python `chainlake-flow-rpcstream:latest` `python:3.11 + librdkafka + Rust` | Go `rpcstream-go:latest` `distroless/static` | 说明 |
+|---|---|---|---|
+| **镜像** | 923 MB / 210 MB 压缩 | **52.8 MB / 12.5 MB** | **小 17 倍**，`k8s` 拉取/升级更快 |
+| **空载常驻 RSS** `run --from chainhead` 等头 10s | 94.8-95.4 MiB `0.6% CPU` | **13.3-14.4 MiB** `0.4% CPU` | **小 7 倍** |
+| **回补峰值 RSS** `parquet_s3` 11 块 10908 rows | 168.2 MiB `35.65% CPU` | **45.3 MiB** `4.67% CPU` | **小 3.7 倍 / CPU 低 87%** |
+| **回补墙钟** 11 块 | 12.84s | **8.29s** `took_ms=8290` | **快 35%** |
+| **6 块 `parquet_s3`** | 5.92s | **4.47s** | 快 24% |
+| **3 块 `blackhole`** | `benchmark --window`（RPC-only）| **1.6s** 5151 rows | 同量级，Go 省 `GIL` |
+| **冷启动** | >1s (`venv + Rust pyo3`) | **<0.1s** 单二进制 | 快 10 倍 |
+| **Avro** | Rust `rayon` 并行 `chainlake_avro` | Go `hamba/avro` + `parquet-go`，`0x00+id+avro` 字节兼容（经 `confluent_kafka AvroDeserializer` 反解 `GO→PYTHON OK`） | 功能等效，少 `FFI/GIL` 层 |
+| **生产意义** | `512Mi` 限额下 `112 MB/天` 增长，22h 后 `OOMKilled`（`pending 11k` 事故） | 同 `256Mi request` 下 `<50 MiB` 稳定，750+ 天才到限额 | 半夜少被叫醒 |
+
+> 采样 `docker stats --no-stream` 每 0.5s 取峰值；`parquet_s3` 落盘经 `pyarrow` 验 `3599 log` 行、`id=log_<tx>_<idx>` 确定性；`kafka` 经 `rpk` + `AvroDeserializer` 双向验。详见 [README_GO.md](README_GO.md) 的 E2E 记录。
 
 ## Docker quickstart (no Kafka needed)
 
@@ -55,16 +74,24 @@ can never break gateway startup. See `erpc.yaml` / `docker/erpc/`.
 
 ## CI images (push to main -> pull on VPS)
 
-Pushing to `main` triggers GitHub Actions: it builds the rpcstream image and
+Pushing to `main` triggers GitHub Actions: it builds **both** images and
 pushes `:<sha>` plus `:latest` to Alibaba Cloud ACR (`.github/workflows/`).
 Local `docker compose up --build` is only needed for dev validation.
 
-On a VPS (e.g. clv001), run prebuilt images instead of building:
-
+**Python (reference):**
 ```bash
 docker login <acr-registry>   # one time; see repo Settings -> Secrets for creds
 RPCSTREAM_IMAGE=<acr-registry>/chainlake/chainlake-rpcstream:latest \
   docker compose pull rpcstream && docker compose up -d
+```
+
+**Go (production, `deploy/docker/Dockerfile` → `distroless/static`):**
+```bash
+docker build -f deploy/docker/Dockerfile -t <acr-registry>/chainlake/rpcstream-go:latest .
+docker push <acr-registry>/chainlake/rpcstream-go:latest
+# or via compose override:
+RPCSTREAM_IMAGE=<acr-registry>/chainlake/rpcstream-go:latest \
+  docker compose -f docker-compose.yml -f deploy/docker/compose.go.yml pull rpcstream && docker compose up -d
 ```
 
 `RPCSTREAM_IMAGE` overrides the default local image name; without it,
@@ -73,15 +100,19 @@ each release is also printed in the Actions run summary.
 
 ## Install
 
-From the repository root:
-
+**Go (production):**
 ```bash
-uv pip install -e .
+go build -o /tmp/rpcstream ./cmd/rpcstream
+/tmp/rpcstream --config pipeline.yaml config-validate
+/tmp/rpcstream --config pipeline.yaml run-backfill --from 26584740 --to 26584742 --workers 4
+# or via Docker:
+docker build -f deploy/docker/Dockerfile -t rpcstream-go:latest .
 ```
 
-Or with the project virtualenv:
-
+**Python (reference, kept for Prefect/dbt):**
 ```bash
+uv pip install -e .
+# or
 source .venv/bin/activate
 pip install -e .
 ```
@@ -89,7 +120,8 @@ pip install -e .
 After editable install, the main entrypoint is:
 
 ```bash
-rpcstream
+rpcstream                  # Python
+/tmp/rpcstream --help      # Go (same flags, see README_GO.md)
 ```
 
 ## Configuration
@@ -389,26 +421,37 @@ More detail:
 ## Repository layout
 
 ```text
-chainlake-flow/
+rpcstream/                          # Go + Python dual runtime (same pipeline.yaml)
 ├── pipeline.yaml          # single pipeline file; `sink:` selects the target
-├── docker-compose.yml     # erpc + seaweed + rpcstream (all sinks, one file)
+├── docker-compose.yml     # erpc + seaweed + rpcstream (Python default)
+├── deploy/
+│   ├── docker/Dockerfile  # Go distroless image (52.8 MB)
+│   └── k8s/rpcstream-go-deploy.yaml
 ├── erpc.yaml              # eRPC gateway config (upstreams rendered at start)
 ├── docker/
 │   ├── erpc/              # upstream catalog renderer + template + snapshot
 │   └── seaweed/           # S3-compatible storage image
 ├── docs/
-├── tests/
-├── scripts/
-└── rpcstream/
-    ├── adapters/
-    ├── cli/
-    ├── config/
-    ├── ingestion/
-    ├── planner/
-    ├── runtime/
-    ├── scheduler/
-    ├── sinks/             # kafka/ | storage (parquet_s3, databricks)
-    └── state/
+├── tests/                 # Python 246 tests (golden oracle)
+├── internal/              # Go 291 tests (11 packages)
+│   ├── chain/evm,sui/     # fetcher/parser/decode/enrich
+│   ├── config/            # pipeline.yaml + env overrides
+│   ├── kafka/             # franz-go + Avro Registry + EOS
+│   ├── storage/           # parquet-go + S3/Databricks
+│   ├── watermark/         # contiguous commit + gap bounds
+│   └── runner/            # worker-pool + sink_gate
+├── cmd/rpcstream/         # Go CLI (cobra, same flags as Python typer)
+├── rpcstream/             # Python (reference, kept for Prefect/dbt)
+│   ├── adapters/
+│   ├── cli/
+│   ├── config/
+│   ├── ingestion/
+│   ├── planner/
+│   ├── runtime/
+│   ├── scheduler/
+│   ├── sinks/             # kafka/ | storage (parquet_s3, databricks)
+│   └── state/
+└── chainlake_avro/        # Rust Avro (Python path only, Go uses hamba/avro)
 ```
 
 ## Useful docs

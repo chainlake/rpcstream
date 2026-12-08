@@ -4,7 +4,7 @@ This directory contains the main design and operational notes for Chainlake Flow
 
 The current runnable system is centered on:
 
-- `rpcstream` as the unified CLI
+- `rpcstream` as the unified CLI (**Go `cmd/rpcstream` production + Python `rpcstream` reference**, same `pipeline.yaml` and Kafka topics; see `../README_GO.md` for Go E2E)
 - EVM ingestion over RPC
 - Kafka sink with optional EOS
 - `commit_watermark` and `cursor_state` based recovery
