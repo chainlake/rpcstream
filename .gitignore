@@ -211,3 +211,7 @@ rpcstream.tar
 
 .codex
 
+
+# Go build outputs
+/rpcstream
+/bin/
