@@ -163,6 +163,7 @@ func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.Pipel
 		SinkTimeout: 300 * time.Second, SinkCooldown: 15 * time.Second,
 		SinkInflightCursors: rt.Engine.SinkInflightCursors,
 	}, sched, fetch, snk, topics, w.wm, nilLogger(log))
+	log.Info("eos.wire", "transactor", func() bool { _, ok := snk.(runner.Transactor); return ok }(), "eos_enabled", rt.Kafka.EOSEnabled)
 	if tx, ok := snk.(runner.Transactor); ok && rt.Kafka.EOSEnabled {
 		if rt.Engine.Concurrency != 1 {
 			log.Warn("eos.force_serial", "concurrency", rt.Engine.Concurrency, "note", "EOS requires concurrency=1; overriding")
@@ -245,6 +246,11 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	log.Info("realtime.stopped",
 		"processed", stats.Processed, "failed", stats.Failed, "rows", stats.Rows,
 		"watermark", resumeVal(cur))
+	// Final flush on shutdown (storage tail + kafka checkpoint row).
+	fctx, fcancel := context.WithTimeout(context.Background(), 60*time.Second)
+	_ = w.runner.FlushCheckpoint(fctx, rt.Topics.Checkpoint, "running")
+	fcancel()
+	w.runner.Close()
 	return nil
 }
 
@@ -386,16 +392,18 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, _ *rpc.Sche
 	if stats.Failed > 0 {
 		return fmt.Errorf("backfill completed with %d failed cursors (watermark=%d)", stats.Failed, curVal)
 	}
+	if os.Getenv("RPCSTREAM_STRICT_WATERMARK") != "" && curVal != *rt.EndCursor {
+		return fmt.Errorf("watermark %d != end %d", curVal, *rt.EndCursor)
+	}
 	// Final durability boundary: storage sinks flush remaining buffers,
 	// kafka persists the completed checkpoint (mirror mark_completed_run).
 	fctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	if err := r.FlushCheckpoint(fctx, rt.Topics.Checkpoint, "completed"); err != nil {
+		r.Close()
 		return fmt.Errorf("final checkpoint flush: %w", err)
 	}
-	if os.Getenv("RPCSTREAM_STRICT_WATERMARK") != "" && curVal != *rt.EndCursor {
-		return fmt.Errorf("watermark %d != end %d", curVal, *rt.EndCursor)
-	}
+	r.Close()
 	return nil
 }
 

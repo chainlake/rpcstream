@@ -97,6 +97,9 @@ func (r *Runner) WithDLQ(d *DLQConfig) *Runner {
 	return r
 }
 
+// Close shuts down the sink (owned by the run layer, after final flush).
+func (r *Runner) Close() error { return r.sink.Close() }
+
 // FetchEVM adapts evm.FetchBlock to FetchFunc with a fixed entity set.
 func FetchEVM(s *rpc.Scheduler, entities []string) FetchFunc {
 	return func(ctx context.Context, cursor int64) (engine.RowBundle, rpc.PhaseStat, error) {
@@ -109,7 +112,8 @@ func (r *Runner) RunBackfill(ctx context.Context, src planner.CursorSource) Stat
 	if err := r.sink.Start(ctx); err != nil && r.log != nil {
 		r.log.Warn("sink.start_failed", "error", err.Error())
 	}
-	defer r.sink.Close()
+	// NOTE: Close is owned by the caller (run.go): final FlushCheckpoint
+	// must run before the client shuts down.
 	start := time.Now()
 	workers := r.cfg.Concurrency
 	if workers <= 0 {
@@ -212,6 +216,9 @@ func (r *Runner) processOne(ctx context.Context, cursor int64, gate chan struct{
 		commit, txErr := r.eosCommit(ctx, cursor, bundle)
 		if txErr != nil {
 			r.wm.MarkFailed(cursor)
+			if r.log != nil {
+				r.log.Warn("engine.eos_commit_failed", "cursor", cursor, "error", txErr.Error())
+			}
 			r.emitDLQ(ctx, "transaction", cursor, "sink", "SinkError", txErr.Error(), nil, nil)
 			out.Error = txErr.Error()
 			return out
@@ -244,25 +251,34 @@ func (r *Runner) processOne(ctx context.Context, cursor int64, gate chan struct{
 		}
 		sctx, cancel := context.WithTimeout(ctx, r.cfg.SinkTimeout)
 		w, serr := r.sink.Send(sctx, topic, rowsAny)
-		cancel()
 		if serr != nil {
+			cancel()
 			if r.wm != nil {
 				r.wm.MarkFailed(cursor)
+			}
+			if r.log != nil {
+				r.log.Warn("engine.sink_send_failed", "cursor", cursor, "entity", entity, "topic", topic, "error", serr.Error())
 			}
 			out.Error = serr.Error()
 			return out
 		}
 		if w != nil {
-			wctx, wcancel := context.WithTimeout(ctx, r.cfg.SinkTimeout)
-			werr := w.Wait(wctx)
-			wcancel()
+			// NOTE: sctx must stay alive until Wait resolves — franz-go
+			// aborts the in-flight produce if the Produce ctx is canceled.
+			werr := w.Wait(sctx)
+			cancel()
 			if werr != nil {
 				if r.wm != nil {
 					r.wm.MarkFailed(cursor)
 				}
+				if r.log != nil {
+					r.log.Warn("engine.sink_delivery_failed", "cursor", cursor, "entity", entity, "topic", topic, "error", werr.Error())
+				}
 				out.Error = werr.Error()
 				return out
 			}
+		} else {
+			cancel()
 		}
 	}
 	out.Timings.SinkEnqueueMs = float64(time.Since(enqT).Microseconds()) / 1000.0

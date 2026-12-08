@@ -25,7 +25,8 @@ func (r *Runner) RunRealtime(ctx context.Context, src planner.CursorSource) Stat
 	if err := r.sink.Start(ctx); err != nil && r.log != nil {
 		r.log.Warn("sink.start_failed", "error", err.Error())
 	}
-	defer r.sink.Close()
+	// NOTE: Close is owned by the caller (run.go): final FlushCheckpoint
+	// must run before the client shuts down.
 	start := time.Now()
 	stats := Stats{}
 	gate := make(chan struct{}, r.cfg.SinkInflightCursors)

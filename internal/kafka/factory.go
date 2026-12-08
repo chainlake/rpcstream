@@ -84,15 +84,24 @@ func Build(ctx context.Context, rt *config.RuntimeConfig, cfg *config.PipelineCo
 	}
 	streaming := cfg.Kafka.Streaming
 	kcfg := Config{
-		Brokers:          brokers,
-		Auth:             auth,
-		LingerMs:         cfg.Kafka.Producer.LingerMs,
-		BatchBytes:       cfg.Kafka.Producer.BatchSize,
-		Compression:      firstEnv("KAFKA_COMPRESSION_TYPE", cfg.Kafka.Producer.CompressionType),
-		MaxBuffered:      ifPositive(streaming.QueueMaxSize, 400),
-		EnqueueTimeoutMs: ifPositive(streaming.EnqueueTimeoutMs, 2000),
-		EOS:              rt.Kafka.EOSEnabled,
-		TransactionalID:  renderTransactionalID(rt, cfg),
+		Brokers:     brokers,
+		Auth:        auth,
+		LingerMs:    cfg.Kafka.Producer.LingerMs,
+		BatchBytes:  cfg.Kafka.Producer.BatchSize,
+		Compression: firstEnv("KAFKA_COMPRESSION_TYPE", cfg.Kafka.Producer.CompressionType),
+		// Client-level buffer rails mirror Python's setdefault
+		// queue.buffering.max.messages=5000 / max.kbytes=32768: they bound
+		// librdkafka memory on broker outage. NOTE: BatchBytes (linger batch)
+		// must NOT be used here — a single record bigger than the buffer cap
+		// is rejected client-side with MESSAGE_TOO_LARGE.
+		QueueMaxSize:         ifPositive(streaming.QueueMaxSize, 400),
+		MaxBuffered:          5000,
+		MaxBufferedBytes:     32 << 20,
+		EnqueueTimeoutMs:     ifPositive(streaming.EnqueueTimeoutMs, 2000),
+		EOS:                  rt.Kafka.EOSEnabled,
+		TransactionalID:      renderTransactionalID(rt, cfg),
+		TransactionTimeoutMs: cfg.Kafka.EOS.TransactionTimeoutMs,
+		DLQTopic:             rt.Topics.DLQ,
 	}
 	var reg *Registry
 	if rt.Kafka.SchemaRegistryOn {
@@ -128,6 +137,15 @@ func Build(ctx context.Context, rt *config.RuntimeConfig, cfg *config.PipelineCo
 	}
 	s, err := NewSink(ctx, kcfg, reg, schemas)
 	if err != nil {
+		return nil, err
+	}
+	// Bootstrap: create business + system topics (idempotent).
+	all := make([]string, 0, len(schemas))
+	for t := range schemas {
+		all = append(all, t)
+	}
+	if err := s.EnsureTopics(ctx, all, 1, 1); err != nil {
+		s.Close()
 		return nil, err
 	}
 	return &Adapter{Sink: s}, nil
