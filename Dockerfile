@@ -11,7 +11,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath \
     -ldflags="-s -w" \
     -o /out/rpcstream \
-    ./cmd/rpcstream
+    ./cmd/rpcstream \
+    || { echo "=== GO BUILD FAILED ==="; go version; go env GOPATH GOMODCACHE GOCACHE GOFLAGS; ls -la ./cmd/rpcstream/; go build ./cmd/rpcstream 2>&1 | head -50; exit 1; }
 
 FROM gcr.io/distroless/static-debian12:nonroot
 WORKDIR /app
