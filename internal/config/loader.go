@@ -198,3 +198,11 @@ func cleanEnvValue(v string) string {
 	}
 	return c
 }
+
+// Exported wrappers for testing (mirror Python _clean_env_value etc.).
+
+func FindEnvPath(configPath string) string { return findEnvPath(configPath) }
+
+func CleanEnvValue(v string) string { return cleanEnvValue(v) }
+
+func LoadEnvFile(configPath string) { loadEnvFile(configPath) }

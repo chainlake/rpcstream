@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"math/rand"
+	"reflect"
 	"sync"
 	"time"
 )
@@ -149,6 +150,32 @@ func (s *Scheduler) AddListener(fn func(int)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.listeners = append(s.listeners, fn)
+}
+
+func (s *Scheduler) RemoveListener(fn func(int)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	target := reflect.ValueOf(fn).Pointer()
+	for i, l := range s.listeners {
+		if reflect.ValueOf(l).Pointer() == target {
+			s.listeners = append(s.listeners[:i], s.listeners[i+1:]...)
+			return
+		}
+	}
+}
+
+// SetLimit is the exported mutation point (mirrors _set_current_limit).
+func (s *Scheduler) SetLimit(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setLimitLocked(n)
+}
+
+// Trip forces a circuit-breaker trip (mirrors _cb_trip) for testing.
+func (s *Scheduler) Trip() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tripLocked()
 }
 
 func (s *Scheduler) setLimitLocked(n int) {

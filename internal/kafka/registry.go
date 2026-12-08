@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -253,7 +254,52 @@ func toString(v any) any {
 	case string:
 		return s
 	default:
+		// Mirror Python normalize_scalar: dict/list -> JSON string.
+		switch v.(type) {
+		case map[string]any, map[string]string, []any, []string, []int:
+			if b, err := json.Marshal(v); err == nil {
+				return string(b)
+			}
+		}
 		return fmt.Sprintf("%v", v)
+	}
+}
+
+// NormalizeScalar mirrors sinks/kafka/protobuf.normalize_scalar for tests.
+func NormalizeScalar(scalar string, value any) any {
+	switch scalar {
+	case "string":
+		if _, ok := value.(string); ok {
+			return value.(string)
+		}
+		if m, ok := value.(map[string]any); ok {
+			if b, err := json.Marshal(m); err == nil {
+				return string(b)
+			}
+		}
+		if arr, ok := value.([]any); ok {
+			if b, err := json.Marshal(arr); err == nil {
+				return string(b)
+			}
+		}
+		return fmt.Sprintf("%v", value)
+	case "int64":
+		switch n := value.(type) {
+		case int:
+			return int64(n)
+		case int64:
+			return n
+		case float64:
+			return int64(n)
+		}
+		return nil
+	case "bool":
+		if b, ok := value.(bool); ok {
+			return b
+		}
+		return false
+	default:
+		return value
 	}
 }
 
@@ -267,4 +313,47 @@ func normalizeJSON(s string) string {
 		return s
 	}
 	return string(out)
+}
+
+// EnsureSchemaRegistryHostBypassesProxy mirrors sinks/kafka/protobuf.py _ensure_schema_registry_host_bypasses_proxy.
+// It ensures the registry host is in NO_PROXY/no_proxy so the producer does not route through a forward proxy.
+func EnsureSchemaRegistryHostBypassesProxy(rawURL string) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	host := u.Hostname()
+	if host == "" {
+		return
+	}
+	for _, envName := range []string{"NO_PROXY", "no_proxy"} {
+		existing := os.Getenv(envName)
+		parts := strings.Split(existing, ",")
+		entries := []string{}
+		seen := map[string]bool{}
+		for _, p := range parts {
+			s := strings.TrimSpace(p)
+			if s == "" {
+				continue
+			}
+			if !seen[s] {
+				entries = append(entries, s)
+				seen[s] = true
+			}
+		}
+		if seen[host] {
+			continue
+		}
+		entries = append(entries, host)
+		os.Setenv(envName, strings.Join(entries, ","))
+	}
+}
+
+// SchemaRegistryConf mirrors ProtobufSerializerRegistry._schema_registry_conf: returns url and basic.auth when present.
+func SchemaRegistryConf(registryURL, basicAuth string) map[string]string {
+	conf := map[string]string{"url": registryURL}
+	if basicAuth != "" {
+		conf["basic.auth.user.info"] = basicAuth
+	}
+	return conf
 }

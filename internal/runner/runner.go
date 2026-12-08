@@ -116,7 +116,9 @@ func (r *Runner) RunBackfill(ctx context.Context, src planner.CursorSource) Stat
 	// must run before the client shuts down.
 	start := time.Now()
 	workers := r.cfg.Concurrency
-	if workers <= 0 {
+	if r.tx != nil {
+		workers = 1
+	} else if workers <= 0 {
 		workers = r.cfg.MaxInflight
 		if workers < 1 {
 			workers = 4

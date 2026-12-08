@@ -6,7 +6,7 @@ package evm
 
 import (
 	"fmt"
-	"strconv"
+	"math/big"
 	"strings"
 )
 
@@ -177,14 +177,32 @@ func topicToAddress(topics []string, i int) any {
 	return "0x" + t[len(t)-40:]
 }
 
+func hexToDecimalString(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+	if s == "" {
+		return "0"
+	}
+	// Use big.Int to support >int64 token amounts (e.g. 31564245107957729075).
+	b, ok := new(big.Int).SetString(s, 16)
+	if !ok {
+		return ""
+	}
+	return b.String()
+}
+
 func decodeTopicUint256(topic string) any {
 	if topic == "" {
 		return nil
 	}
-	if n := HexToDec(topic); n != nil {
-		return strconv.FormatInt(*n, 10)
+	s := hexToDecimalString(topic)
+	if s == "" {
+		return nil
 	}
-	return nil
+	return s
 }
 
 func decodeWordUint256(word string) any { return decodeTopicUint256(word) }
@@ -214,21 +232,34 @@ func decodeUint256Array(data string, index int) []any {
 	if start+64 > len(body) {
 		return nil
 	}
-	length := HexToDec("0x" + body[start:start+64])
-	if length == nil || *length < 0 {
+	lengthStr := hexToDecimalString("0x" + body[start : start+64])
+	if lengthStr == "" {
+		return nil
+	}
+	// Length fits int for array size.
+	var length int64
+	if v, ok := new(big.Int).SetString(lengthStr, 10); ok {
+		if !v.IsInt64() {
+			return nil
+		}
+		length = v.Int64()
+		if length < 0 {
+			return nil
+		}
+	} else {
 		return nil
 	}
 	out := []any{}
 	cur := start + 64
-	for i := int64(0); i < *length; i++ {
+	for i := int64(0); i < length; i++ {
 		if cur+64 > len(body) {
 			break
 		}
-		v := HexToDec("0x" + body[cur:cur+64])
-		if v == nil {
+		s := hexToDecimalString("0x" + body[cur : cur+64])
+		if s == "" {
 			break
 		}
-		out = append(out, strconv.FormatInt(*v, 10))
+		out = append(out, s)
 		cur += 64
 	}
 	return out

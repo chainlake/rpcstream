@@ -75,14 +75,166 @@ func (e *ResponseError) Error() string {
 // IsExpectedWarning mirrors is_expected_warning: transient upstream gaps that
 // must NOT shrink the window or trip the breaker.
 func (e *ResponseError) IsExpectedWarning() bool {
+	return e.IsUpstreamBlockNotReady() || e.IsUpstreamNotSynced()
+}
+
+func (e *ResponseError) IsUpstreamBlockNotReady() bool {
 	msg := strings.ToLower(fmt.Sprintf("%v", e.Message))
 	if strings.Contains(msg, "upstream does not have the requested block yet") {
 		return true
 	}
-	if strings.Contains(msg, "not synced") {
-		return true
+	// Check cause list for ErrUpstreamBlockUnavailable
+	if causes, ok := e.Data["cause"]; ok {
+		if list, ok := causes.([]any); ok {
+			for _, item := range list {
+				if m, ok := item.(map[string]any); ok {
+					if m["code"] == "ErrUpstreamBlockUnavailable" {
+						return true
+					}
+					if nested, ok := m["cause"].(map[string]any); ok {
+						if nested["code"] == "ErrUpstreamBlockUnavailable" {
+							return true
+						}
+					}
+				}
+			}
+		}
 	}
 	return false
+}
+
+func (e *ResponseError) IsUpstreamNotSynced() bool {
+	msg := strings.ToLower(fmt.Sprintf("%v", e.Message))
+	return strings.Contains(msg, "not synced")
+}
+
+func (e *ResponseError) Summary() string {
+	cursor := ""
+	if e.Meta != nil {
+		if c, ok := e.Meta["cursor"]; ok {
+			cursor = fmt.Sprintf(", cursor=%v", c)
+		}
+	}
+	return fmt.Sprintf("rpc_response_error(method=%s, code=%v, message=%s%s)", e.Method, e.Code, e.Message, cursor)
+}
+
+func (e *ResponseError) LogFields() map[string]any {
+	fields := map[string]any{
+		"rpc_error_code":    e.Code,
+		"rpc_error_message": e.Message,
+	}
+	if e.Meta != nil {
+		if c, ok := e.Meta["cursor"]; ok {
+			fields["cursor"] = c
+		}
+	}
+	if details, ok := e.Data["details"].(map[string]any); ok {
+		for src, dst := range map[string]string{
+			"networkId": "network_id",
+			"projectId": "project_id",
+			"upstreams": "upstreams_total",
+			"durationMs": "duration_ms",
+			"retries":   "retries",
+			"attempts":  "attempts",
+			"hedges":    "hedges",
+		} {
+			if v, ok := details[src]; ok {
+				fields[dst] = v
+			}
+		}
+	}
+	// not_ready_upstreams and min/max latest
+	if e.IsUpstreamBlockNotReady() {
+		causes := []map[string]any{}
+		if list, ok := e.Data["cause"].([]any); ok {
+			for _, item := range list {
+				if m, ok := item.(map[string]any); ok {
+					if m["code"] == "ErrUpstreamBlockUnavailable" {
+						causes = append(causes, m)
+					} else if nested, ok := m["cause"].(map[string]any); ok && nested["code"] == "ErrUpstreamBlockUnavailable" {
+						causes = append(causes, nested)
+					}
+				}
+			}
+		}
+		if len(causes) > 0 {
+			fields["not_ready_upstreams"] = len(causes)
+			var latestBlocks []int64
+			var finalizedBlocks []int64
+			for _, c := range causes {
+				if details, ok := c["details"].(map[string]any); ok {
+					if v, ok := details["latestBlock"]; ok {
+						switch n := v.(type) {
+						case int:
+							latestBlocks = append(latestBlocks, int64(n))
+						case float64:
+							latestBlocks = append(latestBlocks, int64(n))
+						case int64:
+							latestBlocks = append(latestBlocks, n)
+						}
+					}
+					if v, ok := details["finalizedBlock"]; ok {
+						switch n := v.(type) {
+						case int:
+							finalizedBlocks = append(finalizedBlocks, int64(n))
+						case float64:
+							finalizedBlocks = append(finalizedBlocks, int64(n))
+						case int64:
+							finalizedBlocks = append(finalizedBlocks, n)
+						}
+					}
+				}
+			}
+			if len(latestBlocks) > 0 {
+				min, max := latestBlocks[0], latestBlocks[0]
+				for _, v := range latestBlocks[1:] {
+					if v < min {
+						min = v
+					}
+					if v > max {
+						max = v
+					}
+				}
+				fields["min_latest_cursor"] = min
+				fields["max_latest_cursor"] = max
+			}
+			if len(finalizedBlocks) > 0 {
+				min, max := finalizedBlocks[0], finalizedBlocks[0]
+				for _, v := range finalizedBlocks[1:] {
+					if v < min {
+						min = v
+					}
+					if v > max {
+						max = v
+					}
+				}
+				fields["min_finalized_cursor"] = min
+				fields["max_finalized_cursor"] = max
+			}
+		}
+	}
+	out := map[string]any{}
+	for k, v := range fields {
+		if v != nil {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// IsExpectedWarningFunc mirrors is_expected_rpc_warning
+func IsExpectedWarning(err error) bool {
+	if re, ok := err.(*ResponseError); ok {
+		return re.IsExpectedWarning()
+	}
+	return false
+}
+
+func SummarizeException(err error) string {
+	if re, ok := err.(*ResponseError); ok {
+		return re.Summary()
+	}
+	return fmt.Sprintf("%v", err)
 }
 
 // Result mirrors RpcTaskMeta-bearing success: value + latency metadata.

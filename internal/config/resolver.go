@@ -168,10 +168,10 @@ func Resolve(cfg *PipelineConfig) (*RuntimeConfig, error) {
 		)
 		main[e] = r.Replace(t)
 	}
-	checkpointTopic := cfg.Checkpoint.Topic
+	checkpointTopic := cfg.Pipeline.Checkpoint.Topic
 	if strings.TrimSpace(checkpointTopic) == "" {
-		// Also allow pipeline.checkpoint.topic (legacy dual location).
-		checkpointTopic = cfg.Pipeline.Checkpoint.Topic
+		// Legacy root checkpoint.topic.
+		checkpointTopic = cfg.Checkpoint.Topic
 	}
 	if strings.TrimSpace(checkpointTopic) == "" {
 		checkpointTopic = fmt.Sprintf("%s.commit_watermark", namespace)
@@ -307,13 +307,11 @@ func resolveInternalEntities(chainType string, entities []string) []string {
 }
 
 func topicKindForEntity(chainType, entity string) string {
-	if chainType == "evm" {
-		switch entity {
-		case "block", "transaction", "log", "trace":
-			return "raw"
-		case "token_transfer":
-			return ""
-		}
+	if entity == "token_transfer" || entity == "raw_envelope" {
+		return ""
+	}
+	if chainType == "evm" && entity == "transaction" {
+		return "enriched"
 	}
 	return "raw"
 }

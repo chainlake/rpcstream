@@ -28,10 +28,11 @@ type Waiter interface {
 
 // Blackhole mirrors sinks/blackhole.py: counts only, never fails.
 type Blackhole struct {
-	mu         sync.Mutex
-	Messages   int
-	Batches    int
-	TopicCount map[string]int
+	mu               sync.Mutex
+	Messages         int
+	Batches          int
+	TransactionCount int
+	TopicCount       map[string]int
 }
 
 func NewBlackhole() *Blackhole { return &Blackhole{TopicCount: map[string]int{}} }
@@ -46,6 +47,43 @@ func (b *Blackhole) Send(_ context.Context, topic string, rows []map[string]any)
 	b.Batches++
 	b.Messages += len(rows)
 	b.TopicCount[topic] += len(rows)
+	return future{}, nil
+}
+
+// SendTransaction mirrors BlackholeSink.send_transaction: counts as one transaction and counts per-topic messages.
+func (b *Blackhole) SendTransaction(_ context.Context, batches []struct {
+	Topic string
+	Rows  []map[string]any
+}) (Waiter, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.TransactionCount++
+	for _, br := range batches {
+		b.Messages += len(br.Rows)
+		b.TopicCount[br.Topic] += len(br.Rows)
+	}
+	return future{}, nil
+}
+
+// SendTx is a convenience helper matching Python's send_transaction([(topic, rows), ...]).
+func (b *Blackhole) SendTx(topicRows [][2]any) (Waiter, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.TransactionCount++
+	for _, tr := range topicRows {
+		topic, _ := tr[0].(string)
+		var n int
+		switch rows := tr[1].(type) {
+		case []map[string]any:
+			n = len(rows)
+			b.Messages += n
+			b.TopicCount[topic] += n
+		case []any:
+			n = len(rows)
+			b.Messages += n
+			b.TopicCount[topic] += n
+		}
+	}
 	return future{}, nil
 }
 

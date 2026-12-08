@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"time"
 )
 
@@ -71,6 +72,10 @@ func Build(p Params) Record {
 	for k, v := range p.Context {
 		ctx[k] = v
 	}
+	var nextRetry any
+	if p.NextRetryAt != nil {
+		nextRetry = *p.NextRetryAt
+	}
 	rec := Record{
 		"chain": p.Chain, "network": p.Network, "pipeline": p.Pipeline,
 		"entity": p.Entity, "cursor": cursor, "stage": p.Stage,
@@ -78,7 +83,7 @@ func Build(p Params) Record {
 		"payload": SummarizePayload(p.Payload), "context": ctx,
 		"retry_count": p.RetryCount, "max_retry": p.MaxRetry,
 		"status": status, "first_seen_at": firstSeen,
-		"last_attempt_at": lastAttempt, "next_retry_at": p.NextRetryAt,
+		"last_attempt_at": lastAttempt, "next_retry_at": nextRetry,
 		"ingest_timestamp": ingestTs,
 	}
 	partitionCursor := "unknown"
@@ -119,6 +124,9 @@ func ShouldRetry(rec Record, nowMs int64) bool {
 	}
 	due, ok := rec["next_retry_at"]
 	if !ok || due == nil {
+		return true
+	}
+	if toInt64(due) == 0 {
 		return true
 	}
 	if nowMs == 0 {
@@ -162,15 +170,151 @@ func SummarizePayload(payload any) map[string]any {
 			}
 		}
 	}
-	summary := map[string]any{"type": fmt.Sprintf("%T", payload)}
+	summary := map[string]any{"type": pythonTypeName(payload)}
+	if sz, ok := payloadSize(payload); ok {
+		summary["size"] = sz
+	}
 	if preview := payloadPreview(payload); preview != nil {
 		summary["preview"] = preview
 	}
 	return summary
 }
 
+func pythonTypeName(v any) string {
+	switch v.(type) {
+	case map[string]any:
+		return "dict"
+	case []any:
+		return "list"
+	case []map[string]any:
+		return "list"
+	case string:
+		return "str"
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return "int"
+	case float32, float64:
+		return "float"
+	case bool:
+		return "bool"
+	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Slice, reflect.Array:
+			return "list"
+		case reflect.Map:
+			return "dict"
+		case reflect.String:
+			return "str"
+		default:
+			return fmt.Sprintf("%T", v)
+		}
+	}
+}
+
+func payloadSize(v any) (int, bool) {
+	switch t := v.(type) {
+	case map[string]any:
+		return len(t), true
+	case []any:
+		return len(t), true
+	case []map[string]any:
+		return len(t), true
+	case string:
+		return len(t), true
+	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Slice, reflect.Array, reflect.Map, reflect.String:
+			return rv.Len(), true
+		}
+	}
+	return 0, false
+}
+
 func payloadPreview(v any) any {
 	switch t := v.(type) {
+	case map[string]any:
+		out := map[string]any{}
+		i := 0
+		for k, item := range t {
+			if i >= 10 {
+				break
+			}
+			out[k] = truncate(item)
+			i++
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	case []any:
+		out := make([]any, 0, 3)
+		for i := 0; i < 3 && i < len(t); i++ {
+			out = append(out, truncate(t[i]))
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, 0, 3)
+		for i := 0; i < 3 && i < len(t); i++ {
+			out = append(out, truncate(t[i]))
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Slice, reflect.Array:
+			n := rv.Len()
+			limit := 3
+			if n < limit {
+				limit = n
+			}
+			if limit == 0 {
+				return nil
+			}
+			out := make([]any, 0, limit)
+			for i := 0; i < limit; i++ {
+				out = append(out, truncate(rv.Index(i).Interface()))
+			}
+			return out
+		case reflect.Map:
+			out := map[string]any{}
+			keys := rv.MapKeys()
+			for i, k := range keys {
+				if i >= 10 {
+					break
+				}
+				ks := fmt.Sprintf("%v", k.Interface())
+				out[ks] = truncate(rv.MapIndex(k).Interface())
+			}
+			if len(out) == 0 {
+				return nil
+			}
+			return out
+		}
+		tr := truncate(v)
+		// If truncate returns empty string for empty preview, treat as nil?
+		if s, ok := tr.(string); ok && s == "" {
+			return nil
+		}
+		return tr
+	}
+}
+
+func truncate(v any) any {
+	switch t := v.(type) {
+	case string:
+		if len(t) > PayloadPreviewLimit {
+			return t[:PayloadPreviewLimit] + "..."
+		}
+		return t
+	case nil, bool, int, int64, float64:
+		return v
 	case map[string]any:
 		out := map[string]any{}
 		i := 0
@@ -188,21 +332,44 @@ func payloadPreview(v any) any {
 			out = append(out, truncate(t[i]))
 		}
 		return out
-	default:
-		return truncate(v)
-	}
-}
-
-func truncate(v any) any {
-	switch t := v.(type) {
-	case string:
-		if len(t) > PayloadPreviewLimit {
-			return t[:PayloadPreviewLimit] + "..."
+	case []map[string]any:
+		out := make([]any, 0, 3)
+		for i := 0; i < 3 && i < len(t); i++ {
+			out = append(out, truncate(t[i]))
 		}
-		return t
-	case nil, bool, int, int64, float64:
-		return v
+		return out
 	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Map:
+			out := map[string]any{}
+			keys := rv.MapKeys()
+			for i, k := range keys {
+				if i >= 10 {
+					break
+				}
+				ks := fmt.Sprintf("%v", k.Interface())
+				out[ks] = truncate(rv.MapIndex(k).Interface())
+			}
+			return out
+		case reflect.Slice, reflect.Array:
+			n := rv.Len()
+			limit := 3
+			if n < limit {
+				limit = n
+			}
+			out := make([]any, 0, limit)
+			for i := 0; i < limit; i++ {
+				out = append(out, truncate(rv.Index(i).Interface()))
+			}
+			return out
+		case reflect.String:
+			s := rv.String()
+			if len(s) > PayloadPreviewLimit {
+				return s[:PayloadPreviewLimit] + "..."
+			}
+			return s
+		}
 		s := fmt.Sprintf("%v", v)
 		if len(s) > PayloadPreviewLimit {
 			return s[:PayloadPreviewLimit] + "..."
@@ -230,6 +397,16 @@ func toInt64(v any) int64 {
 		return int64(n)
 	case int64:
 		return n
+	case *int64:
+		if n != nil {
+			return *n
+		}
+		return 0
+	case *int:
+		if n != nil {
+			return int64(*n)
+		}
+		return 0
 	case float64:
 		return int64(n)
 	case json.Number:
@@ -237,6 +414,151 @@ func toInt64(v any) int64 {
 		return i
 	}
 	return 0
+}
+
+// BuildRetry mirrors build_retry_record.
+func BuildRetry(prev Record, errorType, errorMessage string, payload any, fctx map[string]any, baseDelayMs int64, nowMs int64) Record {
+	if nowMs == 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if baseDelayMs <= 0 {
+		baseDelayMs = 1000
+	}
+	retryCount := toInt(prev["retry_count"]) + 1
+	maxRetry := toInt(prev["max_retry"])
+	exhausted := retryCount >= maxRetry
+	var nextRetry *int64
+	if !exhausted {
+		nxt := ComputeNextRetryAt(retryCount, baseDelayMs, nowMs)
+		nextRetry = &nxt
+	}
+	id, _ := prev["id"].(string)
+	// _normalize_optional_int: 0 or "" => nil
+	var firstSeen *int64
+	if v := prev["first_seen_at"]; v != nil && toInt64(v) != 0 {
+		nv := toInt64(v)
+		firstSeen = &nv
+	}
+	if payload == nil {
+		if p, ok := prev["payload"]; ok {
+			payload = p
+		}
+	}
+	if fctx == nil {
+		if c, ok := prev["context"].(map[string]any); ok {
+			fctx = c
+		}
+	}
+	chain, _ := prev["chain"].(string)
+	network, _ := prev["network"].(string)
+	pipeline, _ := prev["pipeline"].(string)
+	entity, _ := prev["entity"].(string)
+	stage, _ := prev["stage"].(string)
+	var cursor *int64
+	if cur := prev["cursor"]; cur != nil {
+		v := toInt64(cur)
+		// distinguish 0-cursor vs nil: if original was nil, don't set
+		// but toInt64(0)==0 ambiguous; check nil already handled
+		// For non-nil, set cursor even if 0
+		cursor = &v
+		// If original was nil, prev["cursor"] is nil, already returned
+		// So this path means it was non-nil
+		if prev["cursor"] == nil {
+			cursor = nil
+		}
+	}
+	// Correct cursor handling: if prev["cursor"] is nil, keep nil; else use value
+	if prev["cursor"] == nil {
+		cursor = nil
+	}
+	status := Retrying
+	if exhausted {
+		status = Failed
+	}
+	return Build(Params{
+		Chain: chain, Network: network, Pipeline: pipeline,
+		Entity: entity, Cursor: cursor, Stage: stage,
+		ErrorType: errorType, ErrorMessage: errorMessage,
+		Payload: payload, Context: fctx,
+		RetryCount: retryCount, MaxRetry: maxRetry,
+		Status: status,
+		FirstSeenAt: firstSeen,
+		LastAttemptAt: &nowMs,
+		NextRetryAt: nextRetry,
+		IngestTs: &nowMs,
+		RecordID: id,
+	})
+}
+
+// BuildResolved mirrors build_resolved_record.
+func BuildResolved(prev Record, nowMs int64) Record {
+	if nowMs == 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	id, _ := prev["id"].(string)
+	var firstSeen *int64
+	if v := prev["first_seen_at"]; v != nil && toInt64(v) != 0 {
+		nv := toInt64(v)
+		firstSeen = &nv
+	}
+	chain, _ := prev["chain"].(string)
+	network, _ := prev["network"].(string)
+	pipeline, _ := prev["pipeline"].(string)
+	entity, _ := prev["entity"].(string)
+	stage, _ := prev["stage"].(string)
+	errType, _ := prev["error_type"].(string)
+	if errType == "" {
+		errType = "Resolved"
+	}
+	errMsg, _ := prev["error_message"].(string)
+	if errMsg == "" {
+		errMsg = "resolved"
+	}
+	var cursor *int64
+	if prev["cursor"] != nil {
+		v := toInt64(prev["cursor"])
+		cursor = &v
+	}
+	var payload any
+	if p, ok := prev["payload"]; ok {
+		payload = p
+	}
+	var fctx map[string]any
+	if c, ok := prev["context"].(map[string]any); ok {
+		fctx = c
+	}
+	return Build(Params{
+		Chain: chain, Network: network, Pipeline: pipeline,
+		Entity: entity, Cursor: cursor, Stage: stage,
+		ErrorType: errType, ErrorMessage: errMsg,
+		Payload: payload, Context: fctx,
+		RetryCount: toInt(prev["retry_count"]), MaxRetry: toInt(prev["max_retry"]),
+		Status: Resolved,
+		FirstSeenAt: firstSeen,
+		LastAttemptAt: &nowMs,
+		NextRetryAt: nil,
+		IngestTs: &nowMs,
+		RecordID: id,
+	})
+}
+
+// RetryDelayMs mirrors retry_delay_ms.
+func RetryDelayMs(rec Record, nowMs int64) int64 {
+	due, ok := rec["next_retry_at"]
+	if !ok || due == nil {
+		return 0
+	}
+	if toInt64(due) == 0 {
+		return 0
+	}
+	if nowMs == 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	delay := toInt64(due) - nowMs
+	if delay < 0 {
+		return 0
+	}
+	return delay
 }
 
 func max(a, b int) int {

@@ -65,16 +65,10 @@ func NewRealtime(t Tracker, start any, resume *int64) *RealtimeCursorSource {
 		}
 	case int64:
 		n := v
-		if resume != nil && *resume+1 > n {
-			n = *resume + 1
-		}
 		s.resumeAfter = &n
 		s.next = &n
 	case int:
 		n := int64(v)
-		if resume != nil && *resume+1 > n {
-			n = *resume + 1
-		}
 		s.resumeAfter = &n
 		s.next = &n
 	}
@@ -84,6 +78,50 @@ func NewRealtime(t Tracker, start any, resume *int64) *RealtimeCursorSource {
 		s.next = &n
 	}
 	return s
+}
+
+// BuildCursorSource mirrors planner/cursor_source.py build_cursor_source.
+func BuildCursorSource(mode string, start any, end *int64, tracker Tracker, resume *int64) (CursorSource, error) {
+	if mode == "backfill" {
+		var s int64
+		switch v := start.(type) {
+		case int:
+			s = int64(v)
+		case int64:
+			s = v
+		case float64:
+			s = int64(v)
+		default:
+			return nil, fmt.Errorf("backfill start must be int, got %T", start)
+		}
+		if resume != nil && *resume+1 > s {
+			s = *resume + 1
+		}
+		if end == nil {
+			return nil, fmt.Errorf("backfill end required")
+		}
+		return NewBackfill(s, *end)
+	}
+	// realtime
+	switch v := start.(type) {
+	case string:
+		if v == "checkpoint" && resume != nil {
+			n := *resume + 1
+			return NewRealtime(tracker, n, nil), nil
+		} else if v == "checkpoint" {
+			return NewRealtime(tracker, "chainhead", nil), nil
+		}
+		return NewRealtime(tracker, v, nil), nil
+	case int, int64:
+		// explicit start ignores saved watermark (like Python)
+		return NewRealtime(tracker, v, nil), nil
+	default:
+		if resume != nil {
+			n := *resume + 1
+			return NewRealtime(tracker, n, nil), nil
+		}
+		return NewRealtime(tracker, "chainhead", nil), nil
+	}
 }
 
 func (s *RealtimeCursorSource) NextCursor(ctx context.Context) (int64, bool, error) {
