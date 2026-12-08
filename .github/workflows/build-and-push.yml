@@ -32,9 +32,16 @@ jobs:
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
+      - name: Preflight Go build (diagnostics in summary)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src golang:1.26-bookworm sh -c '
+            echo "=== ls cmd/rpcstream ==="; ls cmd/rpcstream/ | head
+            echo "=== go build -mod=vendor ==="; CGO_ENABLED=0 go build -mod=vendor -o /tmp/rpcstream ./cmd/rpcstream 2>&1 | head -40
+            echo "EXIT=$?"
+          ' | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
+        id: meta        uses: docker/metadata-action@v5
         with:
           images: ${{ vars.ACR_REGISTRY }}/chainlake/rpcstream
           tags: |
