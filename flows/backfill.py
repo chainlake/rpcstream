@@ -31,6 +31,51 @@ def _go_binary() -> str:
     raise RuntimeError(f"Go rpcstream binary not found at {cand} (set GO_BINARY)")
 
 
+def _load_yaml(path: str) -> dict:
+    try:
+        import yaml  # prefect image ships pyyaml
+        with open(path) as f:
+            return yaml.safe_load(f) or {}
+    except Exception:
+        return {}
+
+
+def _erpc_full_url() -> str:
+    """Build the eRPC endpoint Go uses: {base}/{project}/{chain_type}/{chain_id}.
+
+    Accepts an explicit ERPC_RPC_URL override. Otherwise derives the suffix
+    from pipeline.yaml (erpc.project_id, chain.name/network) and
+    chain_profiles.yaml (name+network -> chain_uid like evm:1).
+    """
+    override = os.getenv("ERPC_RPC_URL")
+    if override:
+        return override.rstrip("/")
+    base = os.getenv("ERPC_BASE_URL", "http://localhost:4000").rstrip("/")
+    cfg = _load_yaml(os.getenv("PIPELINE_CONFIG", "/app/pipeline.yaml"))
+    project = (cfg.get("erpc") or {}).get("project_id") or "main"
+    chain = cfg.get("chain") or {}
+    name = str(chain.get("name") or "").lower()
+    network = str(chain.get("network") or "").lower()
+    profiles_path = os.getenv(
+        "CHAIN_PROFILES_PATH", "/app/chain_profiles.yaml"
+    )
+    chain_uid = ""
+    for entry in (_load_yaml(profiles_path).get("chains") or []):
+        meta = entry.get("meta") or {}
+        if (
+            str(meta.get("chain_name", "")).lower() == name
+            and str(meta.get("network", "")).lower() == network
+        ):
+            chain_uid = str(meta.get("chain_uid") or "")
+            break
+    if not chain_uid or ":" not in chain_uid:
+        raise RuntimeError(
+            f"cannot resolve chain_uid for {name}/{network}; set ERPC_RPC_URL"
+        )
+    chain_type, chain_id = chain_uid.split(":", 1)
+    return f"{base}/{project}/{chain_type}/{chain_id}"
+
+
 def _rpc(base_url: str, method: str, params: list) -> object:
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     req = urllib.request.Request(
@@ -139,9 +184,10 @@ def backfill(
     workers: int = 4,
 ) -> dict:
     logger = get_run_logger()
-    erpc_base = os.getenv("ERPC_BASE_URL", "http://localhost:4000").rstrip("/")
+    erpc_url = _erpc_full_url()
+    logger.info("eRPC endpoint for date resolution: %s", erpc_url)
     entity_list = list(entities) if entities else list(DEFAULT_ENTITIES)
-    fb, tb = _resolve_range(erpc_base, from_block, to_block, from_date, to_date)
+    fb, tb = _resolve_range(erpc_url, from_block, to_block, from_date, to_date)
     logger.info(
         "backfill range resolved: blocks %d..%d (%d blocks), entities=%s",
         fb, tb, tb - fb + 1, ",".join(entity_list),
