@@ -11,8 +11,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -mod=vendor \
     -trimpath \
     -ldflags="-s -w" \
     -o /out/rpcstream \
-    ./cmd/rpcstream \
-    || { echo "=== VENDOR BUILD FAILED ==="; ls -la vendor/ | head -5; cat vendor/modules.txt | head -5; go build -mod=vendor ./cmd/rpcstream 2>&1 | head -40; exit 1; }
+    ./cmd/rpcstream
 
 FROM gcr.io/distroless/static-debian12:nonroot
 WORKDIR /app
