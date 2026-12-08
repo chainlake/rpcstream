@@ -1,0 +1,54 @@
+# Sample Deployment for the Go engine (mirrors k8s/bsc-realtime-ingestion-prod).
+# Image: built from Dockerfile.go (`docker build -f Dockerfile.go -t <registry>/rpcstream-go:latest .`).
+# Secrets (Kafka SASL, S3, Databricks, Schema Registry) come from env vars
+# referencing mounted secrets — never baked into the image.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rpcstream-go
+  labels:
+    app: rpcstream-go
+spec:
+  replicas: 1 # single-writer per pipeline; scale by sharding pipelines, not replicas
+  selector:
+    matchLabels:
+      app: rpcstream-go
+  template:
+    metadata:
+      labels:
+        app: rpcstream-go
+    spec:
+      containers:
+        - name: rpcstream
+          image: <registry>/rpcstream-go:latest
+          args: ["run"]
+          ports:
+            - containerPort: 8080
+          env:
+            - name: ERPC_BASE_URL
+              value: "http://erpc-service.erpc.svc:4000/main/evm/56"
+            - name: SINK_TYPE
+              value: "kafka"
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: "kafka.kafka.svc:9092"
+            - name: HEALTH_PORT
+              value: "8080"
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests: { cpu: "500m", memory: "256Mi" }
+            limits: { cpu: "2000m", memory: "1Gi" }
+          volumeMounts:
+            - name: config
+              mountPath: /app/pipeline.yaml
+              subPath: pipeline.yaml
+      volumes:
+        - name: config
+          configMap:
+            name: rpcstream-go-config

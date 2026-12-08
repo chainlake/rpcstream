@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/chainlake/rpcstream/internal/chain"
 	"github.com/chainlake/rpcstream/internal/checkpoint"
 	"github.com/chainlake/rpcstream/internal/config"
 	"github.com/chainlake/rpcstream/internal/kafka"
@@ -52,9 +53,20 @@ func schedulerFromRT(rt *config.RuntimeConfig, cfg *config.PipelineConfig) *rpc.
 	return rpc.NewScheduler(client, scfg)
 }
 
-// wireRunner builds scheduler + watermark (+file-checkpoint resume) + runner.
-// Returns runner, cursor source thunk, file store (nil for kafka mode) and resume cursor.
-func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.PipelineConfig, log logIface, sched *rpc.Scheduler) (*runner.Runner, *watermark.Manager, *checkpoint.FileStore, *int64, error) {
+// wired bundles everything runRealtime/runBackfill need.
+type wired struct {
+	runner *runner.Runner
+	wm     *watermark.Manager
+	store  *checkpoint.FileStore
+	resume *int64
+	kafka  *kafka.Adapter
+	kstate *kafka.StateLoader
+	cid    checkpoint.Identity
+	wid    watermark.Identity
+}
+
+// wireRunner builds scheduler + watermark (+checkpoint resume) + runner.
+func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.PipelineConfig, log logIface, sched *rpc.Scheduler) (*wired, error) {
 	id := watermark.Identity{
 		Pipeline: rt.PipelineName, ChainUID: rt.ChainUID, ChainType: rt.ChainType,
 		Network: rt.Network, Mode: rt.PipelineMode, PrimaryUnit: "block", Entities: rt.Entities,
@@ -63,8 +75,8 @@ func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.Pipel
 		Pipeline: id.Pipeline, ChainUID: id.ChainUID, ChainType: id.ChainType,
 		Network: id.Network, Mode: id.Mode, PrimaryUnit: id.PrimaryUnit, Entities: id.Entities,
 	}
-	var store *checkpoint.FileStore
-	var resume *int64
+	w := &wired{cid: cid, wid: id}
+	// ---- checkpoint resume (file or kafka) ----
 	if rt.SinkType == "parquet_s3" || rt.SinkType == "databricks" {
 		path := "./data/checkpoint.json"
 		if rt.SinkType == "parquet_s3" && rt.S3 != nil && rt.S3.CheckpointPath != "" {
@@ -73,45 +85,84 @@ func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.Pipel
 		if rt.SinkType == "databricks" && rt.Databricks != nil && rt.Databricks.CheckpointPath != "" {
 			path = rt.Databricks.CheckpointPath
 		}
-		// Secrets never come from the file for paths either: allow env override.
 		if env := os.Getenv("CHECKPOINT_PATH"); env != "" {
 			path = env
 		}
-		store = checkpoint.NewFileStore(path)
-		rec, err := store.Load(cid)
+		w.store = checkpoint.NewFileStore(path)
+		rec, err := w.store.Load(cid)
 		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("load checkpoint: %w", err)
+			return nil, fmt.Errorf("load checkpoint: %w", err)
 		}
 		if rec != nil {
 			c := rec.Cursor
-			resume = &c
+			w.resume = &c
 			log.Info("checkpoint.loaded", "path", path, "cursor", c, "status", rec.Status)
 		}
-		_ = cfg
 	}
-	wm := watermark.NewManager(id, resume, rt.Checkpoint.MaxGapAgeSec, rt.Checkpoint.MaxGapCount,
-		rt.Checkpoint.MaxPendingCompleted, rt.Checkpoint.StatePersistWindow)
 	var snk sink.Interface = sink.NewBlackhole()
 	if rt.SinkType == "kafka" {
 		adapter, err := kafka.Build(ctx, rt, cfg)
 		if err != nil {
-			return nil, nil, nil, nil, err
+			return nil, err
+		}
+		snk = adapter
+		w.kafka = adapter
+		bootCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		rec, err := adapter.Resume().Checkpoint(bootCtx, adapter.Registry(), rt.Topics.Checkpoint, cid)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("load kafka checkpoint: %w", err)
+		}
+		if rec != nil {
+			c := rec.Cursor
+			w.resume = &c
+			log.Info("checkpoint.loaded", "topic", rt.Topics.Checkpoint, "cursor", c, "status", rec.Status)
+		}
+		loader, err := adapter.Resume().NewStateLoader(bootCtx, adapter.Registry(), rt.Topics.WatermarkState, cid, nil)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("init watermark state reader: %w", err)
+		}
+		w.kstate = loader
+	} else if rt.SinkType == "parquet_s3" || rt.SinkType == "databricks" {
+		adapter, err := buildStorageSink(ctx, rt, cfg, w.store, w.cid, log)
+		if err != nil {
+			return nil, err
 		}
 		snk = adapter
 	} else if rt.SinkType != "blackhole" {
 		log.Warn("sink.storage_deferred",
 			"configured", rt.SinkType,
-			"note", "parquet_s3/databricks sinks land in batch-5; running on blackhole, file checkpoint still persists")
+			"note", "parquet_s3/databricks sinks land later in batch-5; running on blackhole, file checkpoint still persists")
+	}
+	w.wm = watermark.NewManager(id, w.resume, rt.Checkpoint.MaxGapAgeSec, rt.Checkpoint.MaxGapCount,
+		rt.Checkpoint.MaxPendingCompleted, rt.Checkpoint.StatePersistWindow)
+	// ---- watermark_state bootstrap (kafka only) ----
+	if w.kstate != nil {
+		dloadCtx, dlcancel := context.WithTimeout(ctx, 120*time.Second)
+		delta, _, err := w.kstate.Load(dloadCtx, w.resume)
+		dlcancel()
+		if err != nil {
+			return nil, fmt.Errorf("load watermark state: %w", err)
+		}
+		if len(delta) > 0 {
+			log.Info("watermark_state.loaded", "topic", rt.Topics.WatermarkState, "records", len(delta))
+			w.wm.HydrateExternal(delta)
+		}
 	}
 	topics := map[string]string{}
 	for e, t := range rt.Topics.Main {
 		topics[e] = t
 	}
+	fetch, err := chain.ForChain(rt.ChainType, sched, rt.Internal)
+	if err != nil {
+		return nil, err
+	}
 	r := runner.New(runner.Config{
 		Concurrency: rt.Engine.Concurrency, MaxInflight: rt.Engine.MaxInflight,
 		SinkTimeout: 300 * time.Second, SinkCooldown: 15 * time.Second,
 		SinkInflightCursors: rt.Engine.SinkInflightCursors,
-	}, sched, runner.FetchEVM(sched, rt.Internal), snk, topics, wm, nilLogger(log))
+	}, sched, fetch, snk, topics, w.wm, nilLogger(log))
 	if tx, ok := snk.(runner.Transactor); ok && rt.Kafka.EOSEnabled {
 		if rt.Engine.Concurrency != 1 {
 			log.Warn("eos.force_serial", "concurrency", rt.Engine.Concurrency, "note", "EOS requires concurrency=1; overriding")
@@ -119,7 +170,7 @@ func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.Pipel
 				Concurrency: 1, MaxInflight: 1,
 				SinkTimeout: 300 * time.Second, SinkCooldown: 15 * time.Second,
 				SinkInflightCursors: 1,
-			}, sched, runner.FetchEVM(sched, rt.Internal), snk, topics, wm, nilLogger(log))
+			}, sched, fetch, snk, topics, w.wm, nilLogger(log))
 		}
 		r.WithTransactor(tx, rt.Topics.Checkpoint, rt.Topics.WatermarkState)
 	}
@@ -127,16 +178,17 @@ func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.Pipel
 		Topic: rt.Topics.DLQ, Chain: rt.ChainName, Network: rt.Network,
 		Pipeline: rt.PipelineName, MaxRetry: 0,
 	})
-	if store != nil {
+	if w.store != nil {
 		cidCopy := cid
 		r.OnAdvance = func(cursor int64) {
-			_ = store.Save(&checkpoint.Record{
+			_ = w.store.Save(&checkpoint.Record{
 				Cursor: cursor, Status: "running",
 				UpdatedAtMs: nowMs(), Identity: cidCopy,
 			})
 		}
 	}
-	return r, wm, store, resume, nil
+	w.runner = r
+	return w, nil
 }
 
 func runCmd() *cobra.Command {
@@ -164,28 +216,94 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	cfg := mustCfg()
+	obsHandles, shutdownObs := setupObs(ctx, cfg, log)
+	defer shutdownObs()
 	sched := schedulerFromRT(rt, cfg)
-	r, wm, _, resume, err := wireRunner(ctx, rt, cfg, log, sched)
+	w, err := wireRunner(ctx, rt, cfg, log, sched)
 	if err != nil {
 		return err
 	}
+	w.runner.WithTracer(obsHandles.Tracer("rpcstream"))
 	if rt.PipelineMode == "backfill" {
-		return runBackfillRange(ctx, rt, sched, r, wm, log)
+		return runBackfillRange(ctx, rt, sched, w.runner, w.wm, log)
+	}
+	// Kafka maintenance: external state refresh + checkpoint flush + tombstones
+	// (mirror WatermarkManager._refresh_loop/_flush_loop/_write_tombstones).
+	if w.kafka != nil {
+		go kafkaMaintenance(ctx, rt, w, log)
 	}
 	tr := tracker.New(sched, time.Duration(rt.Tracker.PollInterval*float64(time.Second)))
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go tr.Run(tctx)
-	src := planner.NewRealtime(tr, rt.StartCursor, resume)
+	src := planner.NewRealtime(tr, rt.StartCursor, w.resume)
 	log.Info("realtime.start",
 		"pipeline", rt.PipelineName, "chain", rt.NetworkLabel,
-		"start", fmt.Sprintf("%v", rt.StartCursor), "resume", resumeVal(resume))
-	stats := r.RunRealtime(ctx, src)
-	cur := wm.Cursor()
+		"start", fmt.Sprintf("%v", rt.StartCursor), "resume", resumeVal(w.resume))
+	stats := w.runner.RunRealtime(ctx, src)
+	cur := w.wm.Cursor()
 	log.Info("realtime.stopped",
 		"processed", stats.Processed, "failed", stats.Failed, "rows", stats.Rows,
 		"watermark", resumeVal(cur))
 	return nil
+}
+
+// kafkaMaintenance runs refresh/flush loops until ctx cancels, then does a
+// final checkpoint flush (mirror stop(status)+flush(force=True)).
+func kafkaMaintenance(ctx context.Context, rt *config.RuntimeConfig, w *wired, log logIface) {
+	refresh := time.NewTicker(1 * time.Second)
+	defer refresh.Stop()
+	flushEvery := time.Duration(rt.Checkpoint.FlushIntervalMs) * time.Millisecond
+	if flushEvery <= 0 {
+		flushEvery = 100 * time.Millisecond
+	}
+	flush := time.NewTicker(flushEvery)
+	defer flush.Stop()
+	flushCheckpoint := func(force bool) {
+		cur := w.wm.Cursor()
+		if cur == nil {
+			return
+		}
+		row := w.wid.CheckpointRow(*cur, "running")
+		row["ingest_timestamp"] = nowMs()
+		fctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		fut, err := w.kafka.SendCheckpoint(fctx, rt.Topics.Checkpoint, row)
+		if err != nil {
+			log.Warn("watermark.checkpoint_flush_failed", "cursor", *cur, "error", err.Error())
+			return
+		}
+		if fut != nil {
+			_ = fut.Wait(fctx)
+		}
+		for _, tomb := range w.wm.TakeTombstones() {
+			key := checkpoint.CursorStateKey(w.cid, tomb)
+			_ = w.kafka.SendTombstone(fctx, rt.Topics.WatermarkState, key)
+		}
+		_ = force
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			flushCheckpoint(true)
+			return
+		case <-refresh.C:
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			delta, _, err := w.kstate.Load(rctx, w.wm.Cursor())
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Warn("watermark.refresh_failed", "error", err.Error())
+				}
+				continue
+			}
+			if len(delta) > 0 {
+				w.wm.MergeExternal(delta)
+			}
+		case <-flush.C:
+			flushCheckpoint(false)
+		}
+	}
 }
 
 func mustCfg() *config.PipelineConfig {
@@ -196,7 +314,7 @@ func mustCfg() *config.PipelineConfig {
 	return cfg
 }
 
-func benchmarkCmd() *cobra.Command {
+func runBackfillCmd() *cobra.Command {
 	var from, to int64
 	var workers int
 	cmd := &cobra.Command{
@@ -221,12 +339,15 @@ func benchmarkCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
 			cfg := mustCfg()
+			obsHandles, shutdownObs := setupObs(ctx, cfg, log)
+			defer shutdownObs()
 			sched := schedulerFromRT(rt, cfg)
-			r, wm, _, _, err := wireRunner(ctx, rt, cfg, log, sched)
+			w, err := wireRunner(ctx, rt, cfg, log, sched)
 			if err != nil {
 				return err
 			}
-			return runBackfillRange(ctx, rt, sched, r, wm, log)
+			w.runner.WithTracer(obsHandles.Tracer("rpcstream"))
+			return runBackfillRange(ctx, rt, sched, w.runner, w.wm, log)
 		},
 	}
 	cmd.Flags().Int64Var(&from, "from", 0, "start cursor (overrides pipeline.from)")

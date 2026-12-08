@@ -22,6 +22,10 @@ type DLQConfig struct {
 // realtime run_stream). Each cursor goes through the same processOne path as
 // backfill, so ordering/dedup guarantees are identical.
 func (r *Runner) RunRealtime(ctx context.Context, src planner.CursorSource) Stats {
+	if err := r.sink.Start(ctx); err != nil && r.log != nil {
+		r.log.Warn("sink.start_failed", "error", err.Error())
+	}
+	defer r.sink.Close()
 	start := time.Now()
 	stats := Stats{}
 	gate := make(chan struct{}, r.cfg.SinkInflightCursors)

@@ -68,6 +68,8 @@ type Manager struct {
 	completed   map[int64]struct{}
 	failed      map[int64]struct{}
 	failedSince map[int64]time.Time
+	// stateVersions deduplicates external cursor_state rows (mirror _state_versions).
+	stateVersions map[int64]int64
 
 	maxGapAgeSec        float64
 	maxGapCount         int
@@ -88,6 +90,7 @@ func NewManager(id Identity, initial *int64, maxGapAgeSec float64, maxGapCount, 
 		completed:           map[int64]struct{}{},
 		failed:              map[int64]struct{}{},
 		failedSince:         map[int64]time.Time{},
+		stateVersions:       map[int64]int64{},
 		maxGapAgeSec:        maxGapAgeSec,
 		maxGapCount:         maxGapCount,
 		maxPendingCompleted: maxPendingCompleted,
@@ -157,6 +160,68 @@ func (m *Manager) MarkFailed(cursor int64) {
 }
 
 // RequiresCursorState mirrors requires_cursor_state (window gate for state rows).
+// ExternalState is one cursor_state row from another writer (mirror
+// WatermarkStateRecord for merge purposes).
+type ExternalState struct {
+	Cursor      int64
+	Status      string // completed | failed
+	UpdatedAtMs int64
+}
+
+// MergeExternal mirrors merge_external_state_records: fold another writer's
+// cursor states in, version-guarded by updated_at_ms. Returns newly advanced watermark.
+func (m *Manager) MergeExternal(records map[int64]ExternalState) *int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for cursor, rec := range records {
+		if m.cursor != nil && cursor <= *m.cursor {
+			continue
+		}
+		prev, ok := m.stateVersions[cursor]
+		if ok && rec.UpdatedAtMs <= prev {
+			continue
+		}
+		m.stateVersions[cursor] = rec.UpdatedAtMs
+		switch rec.Status {
+		case "completed":
+			m.completed[cursor] = struct{}{}
+			delete(m.failed, cursor)
+			delete(m.failedSince, cursor)
+		case "failed":
+			m.failed[cursor] = struct{}{}
+			if _, ok := m.failedSince[cursor]; !ok {
+				m.failedSince[cursor] = time.Now()
+			}
+		}
+	}
+	m.resolveExpiredGapsLocked(time.Now())
+	return m.advanceLocked()
+}
+
+// HydrateExternal mirrors _hydrate_state_records (cold-start bulk load).
+func (m *Manager) HydrateExternal(records map[int64]ExternalState) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for cursor, rec := range records {
+		if m.cursor != nil && cursor <= *m.cursor {
+			continue
+		}
+		m.stateVersions[cursor] = rec.UpdatedAtMs
+		switch rec.Status {
+		case "completed":
+			m.completed[cursor] = struct{}{}
+			delete(m.failed, cursor)
+			delete(m.failedSince, cursor)
+		case "failed":
+			m.failed[cursor] = struct{}{}
+			if _, ok := m.failedSince[cursor]; !ok {
+				m.failedSince[cursor] = time.Now()
+			}
+		}
+	}
+	m.advanceLocked()
+}
+
 // PreviewCompleted returns the contiguous watermark if cursor completed,
 // without mutating (mirror preview_completed for the EOS transaction path).
 func (m *Manager) PreviewCompleted(cursor int64) *int64 {
@@ -261,9 +326,19 @@ func (m *Manager) advanceLocked() *int64 {
 		cc := c
 		advanced = &cc
 	}
-	if advanced != nil && len(m.completed) > 0 {
-		// prune hook: committed cursors are already removed from completed
-		// above; nothing else to do in the in-memory port.
+	if advanced != nil && len(m.stateVersions) > 0 {
+		// Prune committed versions for compaction tombstones (mirror Python:
+		// _pending_tombstones feed cursor_state compaction).
+		committed := *m.cursor
+		kept := make(map[int64]int64, len(m.stateVersions))
+		for c, v := range m.stateVersions {
+			if c <= committed {
+				m.pendingTombstones = append(m.pendingTombstones, c)
+			} else {
+				kept[c] = v
+			}
+		}
+		m.stateVersions = kept
 	}
 	return advanced
 }

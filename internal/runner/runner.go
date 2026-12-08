@@ -9,8 +9,13 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/chainlake/rpcstream/internal/chain/evm"
 	"github.com/chainlake/rpcstream/internal/engine"
@@ -56,6 +61,8 @@ type Runner struct {
 	tx                Transactor
 	txCheckpointTopic string
 	txStateTopic      string
+	// tracer is nil when tracing is disabled (zero overhead, same code path).
+	tracer trace.Tracer
 	// OnAdvance fires after the watermark advances past cursor (used by the
 	// file-checkpoint writer; Kafka mode persists via watermark topics).
 	OnAdvance func(cursor int64)
@@ -78,6 +85,12 @@ func New(cfg Config, sched *rpc.Scheduler, fetch FetchFunc, s sink.Interface, to
 	return &Runner{cfg: cfg, sched: sched, fetch: fetch, sink: s, topics: topics, wm: wm, log: log}
 }
 
+// WithTracer enables per-cursor spans (nil = disabled, mirrors sampleRate=0).
+func (r *Runner) WithTracer(t trace.Tracer) *Runner {
+	r.tracer = t
+	return r
+}
+
 // WithDLQ attaches best-effort DLQ delivery (mirror engine _send_dlq).
 func (r *Runner) WithDLQ(d *DLQConfig) *Runner {
 	r.dlq = d
@@ -93,6 +106,10 @@ func FetchEVM(s *rpc.Scheduler, entities []string) FetchFunc {
 
 // RunBackfill drains a bounded source with a worker pool (mirror run_stream).
 func (r *Runner) RunBackfill(ctx context.Context, src planner.CursorSource) Stats {
+	if err := r.sink.Start(ctx); err != nil && r.log != nil {
+		r.log.Warn("sink.start_failed", "error", err.Error())
+	}
+	defer r.sink.Close()
 	start := time.Now()
 	workers := r.cfg.Concurrency
 	if workers <= 0 {
@@ -147,6 +164,18 @@ func (r *Runner) RunBackfill(ctx context.Context, src planner.CursorSource) Stat
 func (r *Runner) processOne(ctx context.Context, cursor int64, gate chan struct{}) engine.Outcome {
 	t0 := time.Now()
 	out := engine.Outcome{Cursor: cursor}
+	if r.tracer != nil {
+		var span trace.Span
+		ctx, span = r.tracer.Start(ctx, "engine.processOne",
+			trace.WithAttributes(attribute.Int64("cursor", cursor)))
+		defer func() {
+			if out.Error != "" {
+				span.RecordError(fmtError(out.Error))
+				span.SetStatus(codes.Error, out.Error)
+			}
+			span.End()
+		}()
+	}
 	// Backpressure at cursor boundary (mirror sink_gate semaphore).
 	select {
 	case gate <- struct{}{}:
@@ -253,5 +282,7 @@ func (r *Runner) processOne(ctx context.Context, cursor int64, gate chan struct{
 	}
 	return out
 }
+
+func fmtError(s string) error { return errors.New(s) }
 
 func round1(v float64) float64 { return float64(int(v*10)) / 10 }

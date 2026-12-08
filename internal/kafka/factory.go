@@ -58,6 +58,14 @@ func (a *Adapter) SendTransaction(ctx context.Context, batches []runner.TxRows) 
 	return f, nil
 }
 
+// ResumeClient builds a resume helper sharing brokers/auth with the producer.
+func (a *Adapter) Resume() *ResumeClient {
+	return NewResumeClient(a.cfg.Brokers, a.cfg.Auth)
+}
+
+// Registry exposes the schema-registry encoder (nil when disabled).
+func (a *Adapter) Registry() *Registry { return a.registry }
+
 // Build constructs the Kafka sink from resolved runtime + raw pipeline config.
 // Secrets come from the env vars named in the config (never the file itself),
 // mirroring config/builder.py.

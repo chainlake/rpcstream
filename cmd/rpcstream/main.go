@@ -41,6 +41,7 @@ deterministic core contracts. Realtime/backfill execution lands in batch 2.`,
 	root.AddCommand(configPrintCmd())
 	root.AddCommand(planCmd())
 	root.AddCommand(runCmd())
+	root.AddCommand(runBackfillCmd())
 	root.AddCommand(benchmarkCmd())
 	root.AddCommand(versionCmd())
 	return root
