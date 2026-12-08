@@ -42,6 +42,15 @@ docker build -f deploy/docker/Dockerfile -t rpcstream-go:batch5 .
 - hive文件名携带cursor区间（重跑覆盖同一对象，bronze按`(block_number,id)`去重）
 - `protobuf` registry模式暂不支持（factory明确报错）
 
+## E2E 已验证（WSL/ETH 主网实测，2026-12-08）
+
+- 基建：`docker compose --profile s3 up erpc-init erpc seaweed`（本地 eRPC :4000 + SeaweedFS :9000/:8888）
+- `run-backfill 3块 blackhole`：5151 行，水位连续，~2s（含公网上游 RPC）
+- `run-backfill 3块 parquet_s3`：2s 落盘，hive key `chain=ethereum-mainnet/entity=*/event_date=*/part-<f>-<l>.parquet`，pyarrow 验 3599 行 log、确定性 id 俱全，`_checkpoint/checkpoint.json` 镜像同步
+- `run 45s realtime`：跟头 6 块 7037 行，水位连续
+- `docker build -f deploy/docker/Dockerfile` + 容器内 backfill：2044 行通过
+- 修掉的真 bug：eRPC path 后缀（`/main/evm/1`）、gzip 重复 Accept-Encoding、backfill 尾部 flush、Send 入队即 resolve（此前逐实体卡 60s）、文件名区间 min/max
+
 ## 后续（按需，不阻塞生产切换）
 
 1. Kafka/对象存储的e2e冒烟（redpanda + MinIO docker-compose）
