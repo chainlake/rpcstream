@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rpcstream-dlq
+  namespace: ingestion
+data:
+  pipeline.yaml: |
+    logLevel: info
+
+    pipeline:
+      from: "checkpoint"
+    chain:
+      name: bsc
+      network: "mainnet"
+
+    entities:
+      - "receipt"
+      - "log"
+      - "block"
+      - "transaction"
+
+    erpc:
+      project_id: main
+      base_url: http://erpc-service.erpc.svc:4000
+      timeout_sec: 10
+      max_retries: 3
+      inflight:
+        min_inflight: 1
+        max_inflight: 10
+        initial_inflight: 5
+        latency_target_ms: 1000
+
+    tracker:
+      # ratio of the chain block interval used to poll head updates
+      poll_interval: 0.5
+
+    engine:
+      concurrency: 10
+
+    kafka:
+      connection:
+        bootstrap_servers: "localhost:30092"
+        security_protocol: SASL_SSL
+        sasl_mechanism: PLAIN
+        auth:
+          username_env: KAFKA_USERNAME
+          password_env: KAFKA_PASSWORD
+        ssl:
+          ca_path_env: KAFKA_CA_PATH
+      common:
+        topic_template: "{chain}_{kind}_{entity}"
+      producer:
+        linger_ms: 50
+        batch_size: 65536
+        compression_type: zstd
+      streaming:
+        batch_size: 100
+        flush_interval_ms: 50
+        queue_maxsize: 100
+      schemaRegistry:
+        enabled: true # false # if false, type and url will be discarded
+        type: avro # or protobuf (default avro)
+        url: "http://localhost:30081"
+
+    telemetry:
+      tracing:
+        enabled: true
+        endpoint: "http://otel-collector.observability.svc:4317"
+        # Probability-based trace sampling: 1.0 exports every new root trace.
+        # Child spans follow the parent decision, preserving linked spans for
+        # sampled replay/retry traces.
+        sampleRate: 1.0
+
+      metrics:
+        enabled: true
+        endpoint: "http://otel-collector.observability.svc:4317"
+        export_interval_ms: 5000

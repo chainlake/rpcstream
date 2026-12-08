@@ -1,0 +1,214 @@
+# Chainlake Flow runtime config -- single file for all sinks.
+#
+# Sink selector (`sink:` below): "kafka" writes Avro to Kafka topics,
+# "parquet_s3" writes Parquet objects to S3-compatible storage. The kafka
+# and s3 sections coexist; only the selected sink is connected at runtime.
+# Target selection never needs a second pipeline file.
+#
+# Local docker (SeaweedFS, no Kafka):
+#   S3_ACCESS_KEY=minioadmin S3_SECRET_KEY=minioadmin \
+#     docker compose -f docker-compose.yml up -d --build
+# Browse objects at http://localhost:8888 (filer file browser, no login),
+# bucket "lakehouse", prefix "raw/chain=<chain>-<network>/...".
+logLevel: info
+
+# Sink selector: "kafka" or "parquet_s3".
+sink: parquet_s3
+
+pipeline:
+  from: "checkpoint"
+
+chain:
+  name: "ethereum"
+  network: "mainnet"
+
+entities:
+  - "block"
+  - "transaction"
+  - "token_transfer"
+  - "log"
+  #- "trace"
+
+erpc:
+  project_id: main
+  # Compose-local eRPC gateway (docker-compose.yml -> erpc service).
+  # rpcstream runs with network_mode: host, so localhost:4000 is the
+  # published eRPC port. Full RPC path becomes
+  # http://localhost:4000/main/evm/1.
+  # Override with ERPC_BASE_URL env (see rpcstream/config/builder.py), e.g.
+  # a fast remote gateway over tailnet: ERPC_BASE_URL=http://clv001:30041.
+  # K8s production endpoint: "http://erpc-service.erpc.svc:4000/main/evm/56".
+  base_url: http://localhost:4000
+  timeout_sec: 10
+  max_retries: 1
+  inflight:
+    max_inflight: 20
+    # latency_target_ms: 0 → fully adaptive. The controller learns the provider's
+    # intrinsic (best-case) latency floor from observed traffic — cheap block/tx
+    # calls on BSC (~450ms) and tiny L2 RPCs (~50ms) alike — and derives the
+    # target from it, so heavy-but-healthy requests (BSC receipt/log ~1.2s) never
+    # collapse concurrency and NO per-chain constant is needed. Set this to a
+    # non-zero value only as an extra hard floor on top of the adaptive target.
+    latency_target_ms: 0
+    # Primary congestion signal is queue wait (how long a request waits for an
+    # admission slot), not single-request rpc_latency. Budget defaults to 15% of
+    # the adaptive target, so it scales with the environment automatically.
+    queue_wait_target_ms: 0
+    adjust_cooldown_windows: 3
+
+engine:
+  # Cursor ingestion worker pool size.
+  # 0   = adaptive: tracks erpc.inflight.current_limit, capped at max_inflight
+  #       (workers >= scheduler limit at all times; shrinks via cooperative
+  #       exit when the circuit breaker trips / latency inflates).
+  # 1   = serial: single worker, strict per-block order (matches eos_enabled).
+  # N>1 = fixed: N long-lived workers, independent of scheduler dynamics.
+  concurrency: 0
+  # NOTE (parquet_s3): delivery futures resolve on enqueue; durability is
+  # enforced at checkpoint time (send_checkpoint flushes first), so the engine
+  # never blocks on flush and sink_inflight_cursors rarely binds. Keep modest.
+  # NOTE (kafka): produce travels over long-haul links in some deployments;
+  # raise sink_failure_timeout_sec if healthy cursors get flagged failed.
+  sink_failure_timeout_sec: 300
+  sink_cooldown_sec: 15
+  # Max cursors concurrently in the sink pipeline (enqueued but not yet
+  # delivery-confirmed). Bounds sink-queue depth so a slow-but-alive sink is
+  # backpressured at the cursor boundary instead of filling the queue.
+  sink_inflight_cursors: 10
+
+tracker:
+  # ratio of the chain block interval used to poll head updates
+  poll_interval: 0.5 # default is 50% of interval_seconds from chain_profiels.yaml
+  websocket_url: wss://ethereum-rpc.publicnode.com
+
+# Object-storage sink (parquet_s3). Secrets come from S3_ACCESS_KEY /
+# S3_SECRET_KEY env vars; values here are non-secret defaults.
+s3:
+  endpoint: http://localhost:9000
+  bucket: lakehouse
+  prefix: raw
+  access_key_env: S3_ACCESS_KEY
+  secret_key_env: S3_SECRET_KEY
+  region: us-east-1
+  use_ssl: false
+  # Flush policy: first trigger wins.
+  #   - realtime (BSC ~3s/block): time trigger dominates -> one file per
+  #     entity every ~60s. Downstream bronze compacts these.
+  #   - backfill (fast catch-up): block/row triggers dominate -> large files.
+  flush_max_blocks: 600
+  flush_interval_sec: 60
+  flush_max_rows: 500_000
+  # Local JSON checkpoint (docker volume); mirrored to S3 _checkpoint/ prefix.
+  checkpoint_path: /app/data/checkpoint.json
+
+# Databricks Unity Catalog Volumes sink. Writes Parquet objects with the
+# Files API to /Volumes/<catalog>/<schema>/<volume>/. Create the volume once:
+#   CREATE VOLUME raw.ethereum.landing;
+# Secrets come from DATABRICKS_HOST / DATABRICKS_TOKEN env vars (User
+# Settings -> Developer -> Access tokens); values here are non-secret.
+# Uploads cross the internet, so defaults favor fewer, larger files than s3.
+databricks:
+  host: ""
+  host_env: DATABRICKS_HOST
+  token_env: DATABRICKS_TOKEN
+  catalog: raw
+  schema: ethereum
+  volume: landing
+  # No inner prefix: the catalog.schema.volume path already scopes the raw
+  # zone, so objects land directly under chain=<chain>-<network>/... .
+  # (Empty string is valid; keep a value here only to add an extra level.)
+  prefix: ""
+  flush_max_blocks: 200
+  flush_interval_sec: 600
+  flush_max_rows: 500_000
+  # Local JSON checkpoint (docker volume). Resume is driven by this file;
+  # the checkpoint JSON is also mirrored into the volume _checkpoint/ dir.
+  checkpoint_path: /app/data/checkpoint.json
+
+kafka:
+  # ── Connection examples ─────────────────────────────────────────────────────
+  #
+  # 1. PLAINTEXT — no auth, no TLS (local dev / internal trusted network)
+  #
+  connection:
+    bootstrap_servers: "localhost:30092"
+  #
+  # ───────────────────────────────────────────────────────────────────────────
+  # 2. SASL_PLAINTEXT — SASL auth over plaintext (internal network with auth)
+  #
+  # connection:
+  #   bootstrap_servers: "localhost:9092"
+  #   security_protocol: SASL_PLAINTEXT
+  #   sasl_mechanism: PLAIN          # or SCRAM-SHA-256 / SCRAM-SHA-512
+  #   auth:
+  #     username_env: KAFKA_USERNAME
+  #     password_env: KAFKA_PASSWORD
+  #
+  # ───────────────────────────────────────────────────────────────────────────
+  # 3. SSL — one-way TLS, no SASL (encrypt traffic, broker-side cert only)
+  #
+  # connection:
+  #   bootstrap_servers: "localhost:9093"
+  #   security_protocol: SSL
+  #   ssl:
+  #     ca_path_env: KAFKA_CA_PATH   # CA cert to verify the broker
+  #
+  # ───────────────────────────────────────────────────────────────────────────
+  # 4. SASL_SSL — SASL auth over TLS (production default, e.g. Confluent Cloud)
+  #
+  # connection:
+  #  bootstrap_servers: "localhost:30092"
+  #  security_protocol: SASL_SSL
+  #  sasl_mechanism: PLAIN            # or SCRAM-SHA-256 / SCRAM-SHA-512
+  #  auth:
+  #    username_env: KAFKA_USERNAME
+  #    password_env: KAFKA_PASSWORD
+  #  ssl:
+  #    ca_path_env: KAFKA_CA_PATH     # omit if broker cert is signed by a public CA
+  # ────────────────────────────────────────────────────────────────────────────
+  common:
+    topic_template: "{namespace}.{kind}_{entity}"
+  producer:
+    linger_ms: 50
+    batch_size: 65536
+    compression_type: lz4    # lz4 for realtime ingestion, zstd for backfill；zstd have higher compression rate
+  streaming:
+    batch_size: 100          # micro-batch size
+    flush_interval_ms: 50    # max wait time
+    # Sink buffer between the engine workers and the single sink worker. 100
+    # was only ~11s of slack at ~9 enqueues/s, so a short broker hiccup
+    # saturated it and every send began timing out.
+    queue_maxsize: 400       # backpressure control
+    # How long a producer waits for room in that queue before the batch counts
+    # as failed. Was hardcoded at 0.1s, which turned sub-second backpressure
+    # into failed cursors (-> sink cooldown -> circuit breaker trip).
+    enqueue_timeout_ms: 2000
+  schemaRegistry:
+    enabled: true # false # if false, type and url will be discarded
+    type: avro # or protobuf (default avro)
+    url: "http://localhost:30081"
+  eos:
+    enabled: false # EOS is sensitive to network latency
+    transactional_id_template: "{pipeline}.{entities}"
+    init_timeout_sec: 30
+    transaction_timeout_ms: 60000
+
+telemetry:
+  tracing:
+    enabled: false
+    endpoint: "http://localhost:4317" # http://otel-collector.observability.svc:4317
+    # Probability-based trace sampling: 0.1 means each new root trace has a 1%
+    # random chance to be exported. This is not "1 out of every 10 blocks" and
+    # does not guarantee the first, last, or any specific block is sampled.
+    # Child spans follow the parent trace decision, so a sampled block/request
+    # keeps its linked RPC, processing, and Kafka spans together.
+    sampleRate: 0.1
+
+  metrics:
+    enabled: false
+    endpoint: "http://localhost:4317"
+    export_interval_ms: 5000
+
+  logs:
+    enabled: false
+    endpoint: "http://localhost:4317"
