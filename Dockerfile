@@ -1,13 +1,16 @@
 # syntax=docker/dockerfile:1
-# rpcstream-go production image: static binary on distroless.
+# rpcstream production image: static Go binary on distroless.
 ARG GO_VERSION=1.26
 
 FROM golang:${GO_VERSION}-bookworm AS build
 WORKDIR /src
-# Vendored deps (go mod vendor) make the build fully offline and immune to
-# proxy.golang.org HTTP/2 stream errors on constrained links.
+# proxy.golang.org intermittently fails with HTTP/2 "stream error: INTERNAL_ERROR"
+# on constrained links; disabling HTTP/2 makes module download reliable.
+ENV GODEBUG=http2client=0
+COPY go.mod go.sum ./
+RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -mod=vendor \
+RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath \
     -ldflags="-s -w" \
     -o /out/rpcstream \
