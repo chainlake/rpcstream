@@ -71,7 +71,7 @@ func TestBuildAvroSchemaNullableAndArray(t *testing.T) {
 	}
 }
 
-func TestNormalizeScalar(t *testing.T) {
+func TestNormalizeScalarPorted(t *testing.T) {
 	got := NormalizeScalar("string", map[string]any{"hello": "world"})
 	want := `{"hello":"world"}`
 	if got != want {

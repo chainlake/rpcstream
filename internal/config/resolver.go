@@ -282,26 +282,60 @@ func normalizeEntities(in []string) []string {
 	return out
 }
 
-// resolveInternalEntities mirrors adapter.resolve_internal_entities (EVM subset for batch 1).
+// resolveInternalEntities mirrors adapters/evm/dag.py resolve_internal_entities.
 func resolveInternalEntities(chainType string, entities []string) []string {
 	if chainType != "evm" {
 		out := append([]string{}, entities...)
 		sort.Strings(out)
 		return out
 	}
-	set := map[string]bool{}
+	// Full DAG resolution (mirrors Python ENTITY_DEPENDENCIES + INTERNAL_ENTITY_ORDER)
+	// Inline to avoid import cycle with chain/evm; logic duplicated from evm.ResolveInternalEntities.
+	sinkOrder := []string{"block", "transaction", "receipt", "log", "trace", "raw_envelope"}
+	deps := map[string][]string{
+		"block":          {"block"},
+		"transaction":    {"block", "transaction", "receipt"},
+		"log":            {"block", "receipt", "log"},
+		"token_transfer": {"log"},
+		"trace":          {"block", "trace"},
+		"receipt":        {"block", "receipt"},
+		"raw_envelope":   {"raw_envelope"},
+	}
+	reqSet := map[string]bool{}
 	for _, e := range entities {
-		set[e] = true
+		e = strings.ToLower(strings.TrimSpace(e))
+		if e != "" {
+			reqSet[e] = true
+		}
 	}
-	// receipt is an internal dependency when log is requested without receipt.
-	if set["log"] && !set["receipt"] {
-		entities = append(append([]string{}, entities...), "receipt")
+	internal := map[string]bool{}
+	pending := []string{}
+	for e := range reqSet {
+		pending = append(pending, e)
 	}
-	// block is needed as context when only log/receipt requested.
-	if (set["log"] || set["receipt"]) && !set["block"] {
-		entities = append(entities, "block")
+	for len(pending) > 0 {
+		entity := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if internal[entity] {
+			continue
+		}
+		internal[entity] = true
+		d, ok := deps[entity]
+		if !ok {
+			d = []string{entity}
+		}
+		for _, dep := range d {
+			if !internal[dep] {
+				pending = append(pending, dep)
+			}
+		}
 	}
-	out := append([]string{}, entities...)
+	out := []string{}
+	for _, e := range sinkOrder {
+		if internal[e] {
+			out = append(out, e)
+		}
+	}
 	sort.Strings(out)
 	return out
 }
