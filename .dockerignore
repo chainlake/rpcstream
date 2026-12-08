@@ -1,31 +1,22 @@
-# Python
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
+# Go
+*.exe
+*.test
+*.out
+/bin/
+/tmp/
 
-# virtual env
-.venv/
-venv/
+# Build
+/data/
+logs/
 
-# git
+# Git
 .git/
 .gitignore
 
-# logs / data
-logs/
-data/
-
-# tests / docs
-tests/
-docs/
-
-# local IDE
+# IDE
 .vscode/
 .idea/
+.DS_Store
 
-# docker
-docker-compose*.yml
-
-# uv / pip cache
-.cache/
+# Docker
+docker-compose.override.yml
