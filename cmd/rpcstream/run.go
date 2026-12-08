@@ -453,25 +453,37 @@ func resumeVal(v *int64) any {
 	return *v
 }
 
-// storageMaintenance periodically persists the contiguous watermark via the
-// storage sink (flush-then-file, mirror included). Crash window = one tick.
+// storageMaintenance persists the contiguous watermark via the storage sink
+// (flush-then-file, mirror included), mirroring Python's WatermarkManager
+// flush loop: it ticks at checkpoint.flush_interval_ms (100ms) and only acts
+// when the watermark has advanced since the last tick. That makes each
+// completed block flush its parquet + checkpoint within ~1s — the same
+// per-block upload cadence as Python's send_checkpoint (which flushes data
+// before writing the checkpoint file). The sink's flush_interval_sec is only
+// a fallback for idle periods and the storage Sink's row cap bounds memory.
 func storageMaintenance(ctx context.Context, rt *config.RuntimeConfig, w *wired, log logIface) {
-	interval := 60 * time.Second
-	if rt.SinkType == "parquet_s3" {
-		interval = time.Duration(rt.S3.FlushIntervalSec * float64(time.Second))
-	} else if rt.SinkType == "databricks" {
-		interval = time.Duration(rt.Databricks.FlushIntervalSec * float64(time.Second))
-	}
+	// Tick often enough to catch every block, but at least 1s to avoid
+	// hammering remote sinks with sub-second PUTs.
+	interval := time.Duration(rt.Checkpoint.FlushIntervalMs) * time.Millisecond
 	if interval <= 0 {
-		interval = 60 * time.Second
+		interval = 100 * time.Millisecond
+	}
+	if interval < time.Second {
+		interval = time.Second
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	var lastCursor int64 = -1
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			cur := w.wm.Cursor()
+			if cur == nil || *cur == lastCursor {
+				continue // no progress since last flush
+			}
+			lastCursor = *cur
 			cctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 			err := w.runner.FlushCheckpoint(cctx, rt.Topics.Checkpoint, "running")
 			cancel()
