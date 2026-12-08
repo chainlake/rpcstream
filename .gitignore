@@ -7,7 +7,6 @@ rpcstream-go
 *.out
 
 # Go cache
-/vendor/
 
 # Data & logs
 /data/
