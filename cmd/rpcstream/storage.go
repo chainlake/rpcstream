@@ -53,6 +53,12 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 		if host == "" || token == "" {
 			return nil, fmt.Errorf("databricks sink needs %s and %s in the environment", c.HostEnv, c.TokenEnv)
 		}
+		// Normalize scheme: DATABRICKS_HOST is often set as a bare hostname
+		// (dbc-xxx.cloud.databricks.com); without https:// the HTTP client
+		// fails with "unsupported protocol scheme".
+		if !strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://") {
+			host = "https://" + host
+		}
 		up := storage.NewDatabricksUploader(host, token, c.Catalog, c.Schema, c.Volume, c.Prefix)
 		scfg.Uploader = up
 		scfg.Prefix = c.Prefix

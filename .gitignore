@@ -1,7 +1,8 @@
 # Binaries
 /bin/
-rpcstream
-rpcstream-go
+# only the root-level built binary, never the cmd/rpcstream/ package dir
+/rpcstream
+/rpcstream-go
 *.exe
 *.test
 *.out
