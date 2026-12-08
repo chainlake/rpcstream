@@ -212,6 +212,7 @@ rpcstream.tar
 .codex
 
 
-# Go build outputs
-/rpcstream
+# Go build outputs (binary only; must not match the rpcstream/ Python package dir)
 /bin/
+/rpcstream-go
+/rpcstream.exe
