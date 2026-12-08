@@ -66,8 +66,10 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 	for e, t := range rt.Topics.Main {
 		topicToEntity[t] = e
 	}
-	topicToEntity[rt.Topics.DLQ] = "dlq"
+	topicToEntity[rt.Topics.DLQ] = "_dlq"
 	s.SetTopics(topicToEntity)
+	// Checkpoint/state rows are acked without storing (file drives resume).
+	s.SetSystemTopics(rt.Topics.Checkpoint, rt.Topics.WatermarkState)
 	return s, nil
 }
 

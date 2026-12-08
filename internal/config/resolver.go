@@ -117,6 +117,16 @@ func Resolve(cfg *PipelineConfig) (*RuntimeConfig, error) {
 	if erpcBase == "" {
 		erpcBase = cfg.Erpc.BaseURL
 	}
+	// Mirror builder.build_erpc_endpoint: append /{project_id}/{chain_type}/{chain_id}.
+	chainID := prof.ChainUID
+	if i := strings.LastIndex(chainID, ":"); i >= 0 {
+		chainID = chainID[i+1:]
+	}
+	project := cfg.Erpc.ProjectID
+	if project == "" {
+		project = "main"
+	}
+	endpoint := strings.TrimRight(erpcBase, "/") + "/" + project + "/" + prof.ChainType + "/" + chainID
 	initial := cfg.Erpc.Inflight.MaxInflight / 2
 	if initial < cfg.Erpc.Inflight.MinInflight {
 		initial = cfg.Erpc.Inflight.MinInflight
@@ -222,7 +232,7 @@ func Resolve(cfg *PipelineConfig) (*RuntimeConfig, error) {
 			SinkCooldownSec:       firstFloatPositive(cfg.Engine.SinkCooldownSec, 15.0),
 			SinkInflightCursors:   firstPositive(cfg.Engine.SinkInflightCursors, 2, 2),
 		},
-		Client: ClientRuntimeView{BaseURL: erpcBase, TimeoutSec: cfg.Erpc.TimeoutSec, MaxRetries: cfg.Erpc.MaxRetries},
+		Client: ClientRuntimeView{BaseURL: endpoint, TimeoutSec: cfg.Erpc.TimeoutSec, MaxRetries: cfg.Erpc.MaxRetries},
 		Kafka: KafkaRuntimeView{
 			BootstrapServers:    cfg.Kafka.Connection.BootstrapServers,
 			TopicTemplate:       template,

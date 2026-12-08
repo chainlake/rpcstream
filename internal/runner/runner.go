@@ -286,3 +286,33 @@ func (r *Runner) processOne(ctx context.Context, cursor int64, gate chan struct{
 func fmtError(s string) error { return errors.New(s) }
 
 func round1(v float64) float64 { return float64(int(v*10)) / 10 }
+
+// FlushCheckpoint persists the current watermark through the sink.
+// Storage sinks flush buffered objects first (durability boundary);
+// Kafka produces the checkpoint row (+ tombstones via maintenance loop).
+// Mirrors WatermarkManager.mark_completed_run / flush(force=True).
+func (r *Runner) FlushCheckpoint(ctx context.Context, topic, status string) error {
+	if r.wm == nil {
+		return nil
+	}
+	cur := r.wm.Cursor()
+	if cur == nil {
+		return nil
+	}
+	if status == "" {
+		status = "running"
+	}
+	row := r.wm.Identity().CheckpointRow(*cur, status)
+	row["ingest_timestamp"] = time.Now().UnixMilli()
+	if id, ok := row["id"].(string); !ok || id == "" {
+		row["id"] = row["kafka_partition_key"]
+	}
+	fut, err := r.sink.SendCheckpoint(ctx, topic, row)
+	if err != nil {
+		return err
+	}
+	if fut != nil {
+		return fut.Wait(ctx)
+	}
+	return nil
+}

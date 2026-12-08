@@ -173,7 +173,8 @@ func (c *Client) once(ctx context.Context, req Request) (any, error) {
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
-	httpReq.Header.Set("Accept-Encoding", "gzip, deflate")
+	// NOTE: do NOT set Accept-Encoding manually — net/http adds gzip itself
+	// and transparently decodes; a manual header disables that.
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
 		return nil, err

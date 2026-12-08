@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -50,7 +51,14 @@ func NewS3Uploader(ctx context.Context, endpoint, bucket, region, accessKey, sec
 		}
 		o.UsePathStyle = true // required by MinIO / SeaweedFS / RustFS
 	})
-	return &S3Uploader{client: client, bucket: bucket}, nil
+	u := &S3Uploader{client: client, bucket: bucket}
+	// Auto-create the bucket on first use (mirror Python parquet writer).
+	if _, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		if _, cerr := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)}); cerr != nil {
+			return nil, fmt.Errorf("s3 create bucket %s: %w", bucket, cerr)
+		}
+	}
+	return u, nil
 }
 
 func (u *S3Uploader) Put(ctx context.Context, key string, body []byte) error {
@@ -133,11 +141,10 @@ func (f *pendingFuture) Wait(ctx context.Context) error {
 }
 
 type entityBuffer struct {
-	rows   []map[string]any
-	first  int64
-	last   int64
-	since  time.Time
-	waiter []*pendingFuture
+	rows  []map[string]any
+	first int64 // min cursor in buffer (filenames must be monotonic for idempotent reruns)
+	last  int64 // max cursor in buffer
+	since time.Time
 }
 
 // Sink buffers rows per entity and flushes Parquet objects (mirror ParquetS3Sink).
@@ -154,9 +161,13 @@ type Sink struct {
 	checkpoint    *checkpoint.FileStore
 	checkpointID  checkpoint.Identity
 	checkpointKey string // S3 _checkpoint key or databricks _checkpoint path ("" = skip mirror)
-	dlqTopic      string
-	topicToEntity map[string]string
-	startOnce     sync.Once
+	// checkpoint/state topics are acked without storing (durable resume is
+	// the checkpoint file; state is in-run only). Mirror Python send().
+	checkpointTopic string
+	stateTopic      string
+	dlqTopic        string
+	topicToEntity   map[string]string
+	startOnce       sync.Once
 }
 
 // SinkConfig mirrors the s3:/databricks: flush policy.
@@ -209,7 +220,20 @@ func (s *Sink) Send(_ context.Context, topic string, rows []map[string]any) (sin
 // Topics maps topic->entity for Send(); set once at wiring.
 func (s *Sink) SetTopics(topicToEntity map[string]string) { s.topicToEntity = topicToEntity }
 
+// SetSystemTopics marks checkpoint/state topics as ack-without-store.
+func (s *Sink) SetSystemTopics(checkpointTopic, stateTopic string) {
+	s.checkpointTopic = checkpointTopic
+	s.stateTopic = stateTopic
+}
+
 func (s *Sink) sendEntity(topic string, rows []map[string]any) (sink.Waiter, error) {
+	// Checkpoint/state topics are acked without storing (mirror Python:
+	// durable resume is driven by the checkpoint file; state is in-run only).
+	if topic == s.checkpointTopic || topic == s.stateTopic {
+		f := &pendingFuture{done: make(chan struct{})}
+		close(f.done)
+		return f, nil
+	}
 	entity := topic
 	if s.topicToEntity != nil {
 		if e, ok := s.topicToEntity[topic]; ok {
@@ -230,41 +254,65 @@ func (s *Sink) sendEntity(topic string, rows []map[string]any) (sink.Waiter, err
 		cursor := cursorOf(row)
 		if len(buf.rows) == 0 {
 			buf.first = cursor
+			buf.last = cursor
 			buf.since = time.Now()
+		} else {
+			if cursor < buf.first {
+				buf.first = cursor
+			}
+			if cursor > buf.last {
+				buf.last = cursor
+			}
 		}
-		buf.last = cursor
 		buf.rows = append(buf.rows, row)
 		f.n++
 	}
-	buf.waiter = append(buf.waiter, f)
 	shouldFlush := len(buf.rows) >= s.flushMaxRows ||
 		(s.flushMaxBlock > 0 && buf.last-buf.first+1 >= s.flushMaxBlock)
 	s.mu.Unlock()
+	// Acknowledge enqueue immediately so the engine never blocks on flush
+	// (mirror Python send()). Durability is enforced at checkpoint time:
+	// SendCheckpoint flushes before advancing the file.
+	close(f.done)
 	if shouldFlush {
-		if err := s.Flush(entity); err != nil {
-			return f, nil // future carries the error (cursor -> failed/DLQ)
-		}
+		_ = s.Flush(entity)
 	}
 	return f, nil
 }
 
-// SendCheckpoint flushes all entities then resolves (durability boundary).
-func (s *Sink) SendCheckpoint(ctx context.Context, _ string, _ map[string]any) (sink.Waiter, error) {
+// SendCheckpoint flushes all buffered rows BEFORE writing the checkpoint
+// file, so the file only ever advances past persisted objects (mirror
+// send_checkpoint). The row carries the contiguous watermark cursor.
+func (s *Sink) SendCheckpoint(ctx context.Context, _ string, row map[string]any) (sink.Waiter, error) {
 	f := &pendingFuture{done: make(chan struct{}), n: 1}
 	if err := s.FlushAll(ctx); err != nil {
+		f.err = err
+		close(f.done)
+		return f, nil
+	}
+	cursor, _ := row["cursor"].(int64)
+	if cursor == 0 {
+		if n, ok := row["cursor"].(int); ok {
+			cursor = int64(n)
+		}
+	}
+	if err := s.saveCheckpoint(cursor); err != nil {
 		f.err = err
 	}
 	close(f.done)
 	return f, nil
 }
 
-// Flush encodes + uploads one entity buffer; resolves its futures; advances checkpoint.
+// Flush encodes + uploads one entity buffer.
 func (s *Sink) Flush(entity string) error {
 	return s.FlushAll(context.Background(), entity)
 }
 
-// FlushAll flushes listed entities (or all when empty) + checkpoint file + mirror.
+// FlushAll uploads listed entities (or all when empty). It never touches the
+// checkpoint file: durability of the file is owned by SendCheckpoint, which
+// flushes first and then advances the file past persisted data only.
 func (s *Sink) FlushAll(ctx context.Context, only ...string) error {
+	dlog("flushall-enter", "only", only)
 	s.mu.Lock()
 	entities := only
 	if len(entities) == 0 {
@@ -281,47 +329,24 @@ func (s *Sink) FlushAll(ctx context.Context, only ...string) error {
 	}
 	s.mu.Unlock()
 	var firstErr error
-	var maxCursor int64 = -1
 	for entity, buf := range pending {
+		dlog("flush-entity-start", "entity", entity, "rows", len(buf.rows), "range", fmt.Sprintf("%d-%d", buf.first, buf.last))
 		body, err := EncodeRows(entity, buf.rows)
 		if err != nil {
-			s.failWaiters(buf, err)
 			firstErr = err
 			continue
 		}
 		key := HiveKey(s.prefix, s.chainSlug, entity, buf.first, buf.last, buf.since)
+		dlog("flush-put-start", "entity", entity, "bytes", len(body))
 		if err := s.uploader.Put(ctx, key, body); err != nil {
-			s.failWaiters(buf, err)
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		s.resolveWaiters(buf, nil)
-		if buf.last > maxCursor {
-			maxCursor = buf.last
-		}
-	}
-	if maxCursor >= 0 && s.checkpoint != nil {
-		if err := s.saveCheckpoint(maxCursor); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		dlog("flush-entity-done", "entity", entity)
 	}
 	return firstErr
-}
-
-func (s *Sink) failWaiters(buf *entityBuffer, err error) {
-	for _, f := range buf.waiter {
-		f.err = err
-		close(f.done)
-	}
-}
-
-func (s *Sink) resolveWaiters(buf *entityBuffer, err error) {
-	for _, f := range buf.waiter {
-		f.err = err
-		close(f.done)
-	}
 }
 
 func (s *Sink) saveCheckpoint(cursor int64) error {
@@ -355,6 +380,7 @@ func (s *Sink) saveCheckpoint(cursor int64) error {
 }
 
 func (s *Sink) flushLoop(ctx context.Context) {
+	dlog("flushloop-start", "interval", s.flushInterval.String())
 	t := time.NewTicker(s.flushInterval)
 	defer t.Stop()
 	for {
@@ -362,9 +388,17 @@ func (s *Sink) flushLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			dlog("flushloop-tick")
 			_ = s.FlushAll(ctx)
 		}
 	}
+}
+
+func dlog(msg string, kv ...any) {
+	if os.Getenv("RPCSTREAM_STORAGE_DEBUG") == "" {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "[storage-debug %s] %s %v\n", time.Now().UTC().Format("15:04:05"), msg, kv)
 }
 
 func cursorOf(row map[string]any) int64 {

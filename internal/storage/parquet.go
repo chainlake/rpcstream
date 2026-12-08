@@ -25,7 +25,7 @@ import (
 // schemaFor resolves entity schemas (EVM + dlq system entity).
 func schemaFor(entity string) (*parquet.Schema, []kafka.Field, error) {
 	e, ok := kafka.EVMEntitySchemas()[entity]
-	if !ok && entity == "dlq" {
+	if !ok && entity == "_dlq" {
 		e, ok = kafka.DLQSchema(), true
 	}
 	if !ok {

@@ -178,15 +178,9 @@ func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.Pipel
 		Topic: rt.Topics.DLQ, Chain: rt.ChainName, Network: rt.Network,
 		Pipeline: rt.PipelineName, MaxRetry: 0,
 	})
-	if w.store != nil {
-		cidCopy := cid
-		r.OnAdvance = func(cursor int64) {
-			_ = w.store.Save(&checkpoint.Record{
-				Cursor: cursor, Status: "running",
-				UpdatedAtMs: nowMs(), Identity: cidCopy,
-			})
-		}
-	}
+	// NOTE: no per-cursor file save here. The file checkpoint is owned by the
+	// storage sink (SendCheckpoint flushes first, then advances the file past
+	// persisted data only) and by kafkaMaintenance for the kafka sink.
 	w.runner = r
 	return w, nil
 }
@@ -231,6 +225,12 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	// (mirror WatermarkManager._refresh_loop/_flush_loop/_write_tombstones).
 	if w.kafka != nil {
 		go kafkaMaintenance(ctx, rt, w, log)
+	}
+	// Storage maintenance: periodic SendCheckpoint (flush objects first, then
+	// advance the file past persisted data). Cadence follows the object flush
+	// interval so one tick covers objects + file + mirror.
+	if w.store != nil {
+		go storageMaintenance(ctx, rt, w, log)
 	}
 	tr := tracker.New(sched, time.Duration(rt.Tracker.PollInterval*float64(time.Second)))
 	tctx, cancel := context.WithCancel(ctx)
@@ -386,6 +386,13 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, _ *rpc.Sche
 	if stats.Failed > 0 {
 		return fmt.Errorf("backfill completed with %d failed cursors (watermark=%d)", stats.Failed, curVal)
 	}
+	// Final durability boundary: storage sinks flush remaining buffers,
+	// kafka persists the completed checkpoint (mirror mark_completed_run).
+	fctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if err := r.FlushCheckpoint(fctx, rt.Topics.Checkpoint, "completed"); err != nil {
+		return fmt.Errorf("final checkpoint flush: %w", err)
+	}
 	if os.Getenv("RPCSTREAM_STRICT_WATERMARK") != "" && curVal != *rt.EndCursor {
 		return fmt.Errorf("watermark %d != end %d", curVal, *rt.EndCursor)
 	}
@@ -397,6 +404,35 @@ func resumeVal(v *int64) any {
 		return nil
 	}
 	return *v
+}
+
+// storageMaintenance periodically persists the contiguous watermark via the
+// storage sink (flush-then-file, mirror included). Crash window = one tick.
+func storageMaintenance(ctx context.Context, rt *config.RuntimeConfig, w *wired, log logIface) {
+	interval := 60 * time.Second
+	if rt.SinkType == "parquet_s3" {
+		interval = time.Duration(rt.S3.FlushIntervalSec * float64(time.Second))
+	} else if rt.SinkType == "databricks" {
+		interval = time.Duration(rt.Databricks.FlushIntervalSec * float64(time.Second))
+	}
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			cctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+			err := w.runner.FlushCheckpoint(cctx, rt.Topics.Checkpoint, "running")
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				log.Warn("storage.checkpoint_failed", "error", err.Error())
+			}
+		}
+	}
 }
 
 func nowMs() int64 { return time.Now().UnixMilli() }
