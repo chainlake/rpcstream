@@ -58,7 +58,8 @@
 #     docker setup); if rpcstream starts before erpc is warm it restarts once
 #     via restart: unless-stopped and resumes from the checkpoint file.
 #   - The S3 bucket is auto-created by rpcstream on first flush; no init
-#     container needed.
+#     container needed. The data-init service chowns rpcstream-data to UID
+#     65532 so the nonroot Go image can write checkpoint.json atomically.
 #   - Code is baked into the image; after editing rpcstream/, re-run with
 #     --build. pipeline.yaml / erpc.yaml are mounted read-only so
 #     config edits do NOT need a rebuild, just a container restart.
@@ -89,6 +90,18 @@ services:
       --template /tpl/erpc.template.yaml
       --fallback /tpl/upstreams.fallback.yaml
       --out /erpc.yaml
+
+  # Named volumes created by Docker are root-owned; the Go rpcstream image
+  # runs as nonroot (65532) and must be able to create /app/data/checkpoint.json.tmp
+  # on every flush. Chown the volume before rpcstream starts (safe to re-run).
+  data-init:
+    image: python:3.11-slim
+    container_name: rpcstream-data-init
+    restart: "no"
+    user: "0:0"
+    volumes:
+      - rpcstream-data:/app/data
+    command: ["chown", "-R", "65532:65532", "/app/data"]
 
   erpc:
     image: ghcr.io/erpc/erpc:latest
@@ -136,11 +149,16 @@ services:
     image: ${RPCSTREAM_IMAGE:-rpcstream:latest}
     build: .
     container_name: rpcstream
+    # Distroless image defaults to nonroot (65532); pin it explicitly so the
+    # checkpoint file written into rpcstream-data stays owned by that UID.
+    user: "65532:65532"
     # Watchtower (auto-update profile) only touches labeled containers.
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
     network_mode: host
     depends_on:
+      data-init:
+        condition: service_completed_successfully
       erpc:
         condition: service_started
       seaweed:
