@@ -209,10 +209,12 @@ func NewSink(cfg SinkConfig) *Sink {
 	}
 	// Hard cap on rows buffered across ALL entities, so memory stays bounded
 	// even when flush_interval_sec is long (databricks) and flush_max_rows is
-	// huge. 50k map rows ~= 100-150MB; flush early instead of OOMing.
+	// huge. Measured ~7.5KB per row (block logs_bloom, log data/topics) and
+	// parquet-go encode doubles it, so 8k rows ~= 120MB peak. A 600s flush
+	// interval would otherwise buffer ~60k rows (~450MB) before the timer.
 	maxTotal := cfg.MaxTotalRows
 	if maxTotal <= 0 {
-		maxTotal = 50_000
+		maxTotal = 8_000
 	}
 	return &Sink{
 		name: cfg.Name, uploader: cfg.Uploader, chainSlug: cfg.ChainSlug,
