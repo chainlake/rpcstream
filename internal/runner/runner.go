@@ -52,6 +52,10 @@ type Runner struct {
 	wm     *watermark.Manager
 	log    *logger.Logger
 	dlq    *DLQConfig
+	// EOS transaction path (nil = disabled).
+	tx                Transactor
+	txCheckpointTopic string
+	txStateTopic      string
 	// OnAdvance fires after the watermark advances past cursor (used by the
 	// file-checkpoint writer; Kafka mode persists via watermark topics).
 	OnAdvance func(cursor int64)
@@ -169,8 +173,32 @@ func (r *Runner) processOne(ctx context.Context, cursor int64, gate chan struct{
 		return out
 	}
 	bundle = finalizeRows(bundle)
-	// Sink fan-out per entity (non-EOS path; EOS lands in batch 4).
+	// Sink fan-out per entity (non-EOS path; EOS uses SendTransaction below).
 	enqT := time.Now()
+	if r.tx != nil {
+		if r.wm == nil {
+			out.Error = "eos mode requires watermark manager"
+			return out
+		}
+		commit, txErr := r.eosCommit(ctx, cursor, bundle)
+		if txErr != nil {
+			r.wm.MarkFailed(cursor)
+			r.emitDLQ(ctx, "transaction", cursor, "sink", "SinkError", txErr.Error(), nil, nil)
+			out.Error = txErr.Error()
+			return out
+		}
+		out.Timings.SinkEnqueueMs = float64(time.Since(enqT).Microseconds()) / 1000.0
+		out.MessageCount = commit.rows
+		out.Success = true
+		r.wm.MarkCompleted(cursor)
+		if adv := r.wm.Cursor(); adv != nil && *adv == commit.watermark && r.OnAdvance != nil {
+			r.OnAdvance(*adv)
+		}
+		if r.log != nil {
+			r.log.Info("engine.processed", "cursor", cursor, "rows", commit.rows, "eos", true)
+		}
+		return out
+	}
 	count := 0
 	for entity, rows := range bundle {
 		topic, ok := r.topics[entity]

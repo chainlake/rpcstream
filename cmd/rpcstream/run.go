@@ -12,6 +12,7 @@ import (
 
 	"github.com/chainlake/rpcstream/internal/checkpoint"
 	"github.com/chainlake/rpcstream/internal/config"
+	"github.com/chainlake/rpcstream/internal/kafka"
 	"github.com/chainlake/rpcstream/internal/planner"
 	"github.com/chainlake/rpcstream/internal/rpc"
 	"github.com/chainlake/rpcstream/internal/runner"
@@ -53,7 +54,7 @@ func schedulerFromRT(rt *config.RuntimeConfig, cfg *config.PipelineConfig) *rpc.
 
 // wireRunner builds scheduler + watermark (+file-checkpoint resume) + runner.
 // Returns runner, cursor source thunk, file store (nil for kafka mode) and resume cursor.
-func wireRunner(rt *config.RuntimeConfig, cfg *config.PipelineConfig, log logIface, sched *rpc.Scheduler) (*runner.Runner, *watermark.Manager, *checkpoint.FileStore, *int64, error) {
+func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.PipelineConfig, log logIface, sched *rpc.Scheduler) (*runner.Runner, *watermark.Manager, *checkpoint.FileStore, *int64, error) {
 	id := watermark.Identity{
 		Pipeline: rt.PipelineName, ChainUID: rt.ChainUID, ChainType: rt.ChainType,
 		Network: rt.Network, Mode: rt.PipelineMode, PrimaryUnit: "block", Entities: rt.Entities,
@@ -90,15 +91,17 @@ func wireRunner(rt *config.RuntimeConfig, cfg *config.PipelineConfig, log logIfa
 	}
 	wm := watermark.NewManager(id, resume, rt.Checkpoint.MaxGapAgeSec, rt.Checkpoint.MaxGapCount,
 		rt.Checkpoint.MaxPendingCompleted, rt.Checkpoint.StatePersistWindow)
-	// Batch 3 sink: blackhole proves the loop; kafka/parquet land in batch 4.
-	// Non-blackhole sink types still run against blackhole with a warning so
-	// realtime plumbing is testable without brokers.
 	var snk sink.Interface = sink.NewBlackhole()
-	if rt.SinkType != "blackhole" && rt.SinkType != "kafka" && rt.SinkType != "parquet_s3" && rt.SinkType != "databricks" {
-		return nil, nil, nil, nil, fmt.Errorf("unknown sink %q", rt.SinkType)
-	}
-	if rt.SinkType != "blackhole" {
-		log.Warn("sink.blackhole_standin", "configured", rt.SinkType, "note", "batch-4 wires the real sink; running on blackhole")
+	if rt.SinkType == "kafka" {
+		adapter, err := kafka.Build(ctx, rt, cfg)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		snk = adapter
+	} else if rt.SinkType != "blackhole" {
+		log.Warn("sink.storage_deferred",
+			"configured", rt.SinkType,
+			"note", "parquet_s3/databricks sinks land in batch-5; running on blackhole, file checkpoint still persists")
 	}
 	topics := map[string]string{}
 	for e, t := range rt.Topics.Main {
@@ -109,6 +112,17 @@ func wireRunner(rt *config.RuntimeConfig, cfg *config.PipelineConfig, log logIfa
 		SinkTimeout: 300 * time.Second, SinkCooldown: 15 * time.Second,
 		SinkInflightCursors: rt.Engine.SinkInflightCursors,
 	}, sched, runner.FetchEVM(sched, rt.Internal), snk, topics, wm, nilLogger(log))
+	if tx, ok := snk.(runner.Transactor); ok && rt.Kafka.EOSEnabled {
+		if rt.Engine.Concurrency != 1 {
+			log.Warn("eos.force_serial", "concurrency", rt.Engine.Concurrency, "note", "EOS requires concurrency=1; overriding")
+			r = runner.New(runner.Config{
+				Concurrency: 1, MaxInflight: 1,
+				SinkTimeout: 300 * time.Second, SinkCooldown: 15 * time.Second,
+				SinkInflightCursors: 1,
+			}, sched, runner.FetchEVM(sched, rt.Internal), snk, topics, wm, nilLogger(log))
+		}
+		r.WithTransactor(tx, rt.Topics.Checkpoint, rt.Topics.WatermarkState)
+	}
 	r.WithDLQ(&runner.DLQConfig{
 		Topic: rt.Topics.DLQ, Chain: rt.ChainName, Network: rt.Network,
 		Pipeline: rt.PipelineName, MaxRetry: 0,
@@ -151,7 +165,7 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	defer stop()
 	cfg := mustCfg()
 	sched := schedulerFromRT(rt, cfg)
-	r, wm, _, resume, err := wireRunner(rt, cfg, log, sched)
+	r, wm, _, resume, err := wireRunner(ctx, rt, cfg, log, sched)
 	if err != nil {
 		return err
 	}
@@ -208,7 +222,7 @@ func benchmarkCmd() *cobra.Command {
 			defer stop()
 			cfg := mustCfg()
 			sched := schedulerFromRT(rt, cfg)
-			r, wm, _, _, err := wireRunner(rt, cfg, log, sched)
+			r, wm, _, _, err := wireRunner(ctx, rt, cfg, log, sched)
 			if err != nil {
 				return err
 			}

@@ -157,6 +157,47 @@ func (m *Manager) MarkFailed(cursor int64) {
 }
 
 // RequiresCursorState mirrors requires_cursor_state (window gate for state rows).
+// PreviewCompleted returns the contiguous watermark if cursor completed,
+// without mutating (mirror preview_completed for the EOS transaction path).
+func (m *Manager) PreviewCompleted(cursor int64) *int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cursor != nil && cursor <= *m.cursor {
+		return nil
+	}
+	completed := make(map[int64]struct{}, len(m.completed)+1)
+	for c := range m.completed {
+		completed[c] = struct{}{}
+	}
+	completed[cursor] = struct{}{}
+	next := m.next
+	if next == nil {
+		if len(completed) == 0 {
+			return nil
+		}
+		min := int64(-1)
+		for c := range completed {
+			if min < 0 || c < min {
+				min = c
+			}
+		}
+		n := min
+		next = &n
+	}
+	var advanced *int64
+	for {
+		if _, ok := completed[*next]; !ok {
+			break
+		}
+		delete(completed, *next)
+		c := *next
+		advanced = &c
+		n := c + 1
+		next = &n
+	}
+	return advanced
+}
+
 func (m *Manager) RequiresCursorState(cursor int64) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
