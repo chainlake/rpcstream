@@ -1,0 +1,215 @@
+// Package runner is the Go port of ingestion/engine.py run_stream/_run_one/_finalize.
+//
+// Determinism contract:
+//   - one cursor = one unit of work; workers never share mutable cursor state
+//   - contiguous commit via watermark.Manager; out-of-order completions held
+//   - sink backpressure at cursor boundary (sinkInflight semaphore)
+//   - EOS mode (batch 3) will force concurrency=1; batch 2 runs non-EOS
+package runner
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/chainlake/rpcstream/internal/chain/evm"
+	"github.com/chainlake/rpcstream/internal/engine"
+	"github.com/chainlake/rpcstream/internal/logger"
+	"github.com/chainlake/rpcstream/internal/planner"
+	"github.com/chainlake/rpcstream/internal/rpc"
+	"github.com/chainlake/rpcstream/internal/sink"
+	"github.com/chainlake/rpcstream/internal/watermark"
+)
+
+// FetchFunc fetches+parses one cursor (wired to evm.FetchBlock in prod,
+// faked in tests).
+type FetchFunc func(ctx context.Context, cursor int64) (engine.RowBundle, rpc.PhaseStat, error)
+
+// Config mirrors EngineRuntime tunables.
+type Config struct {
+	Concurrency         int
+	MaxInflight         int
+	SinkTimeout         time.Duration
+	SinkCooldown        time.Duration
+	SinkInflightCursors int
+}
+
+// Stats aggregates run totals (mirror benchmark dashboard inputs).
+type Stats struct {
+	Processed int64
+	Failed    int64
+	Rows      int64
+	Took      time.Duration
+}
+
+// Runner executes cursors from a planner.CursorSource through fetch->sink.
+type Runner struct {
+	cfg    Config
+	sched  *rpc.Scheduler
+	fetch  FetchFunc
+	sink   sink.Interface
+	topics map[string]string
+	wm     *watermark.Manager
+	log    *logger.Logger
+}
+
+// New wires the runner. topics maps entity->kafka topic (or blackhole topic).
+func New(cfg Config, sched *rpc.Scheduler, fetch FetchFunc, s sink.Interface, topics map[string]string, wm *watermark.Manager, log *logger.Logger) *Runner {
+	if cfg.MaxInflight < 1 {
+		cfg.MaxInflight = 1
+	}
+	if cfg.SinkInflightCursors < 1 {
+		cfg.SinkInflightCursors = 1
+	}
+	if cfg.SinkTimeout <= 0 {
+		cfg.SinkTimeout = 300 * time.Second
+	}
+	if cfg.SinkCooldown <= 0 {
+		cfg.SinkCooldown = 15 * time.Second
+	}
+	return &Runner{cfg: cfg, sched: sched, fetch: fetch, sink: s, topics: topics, wm: wm, log: log}
+}
+
+// FetchEVM adapts evm.FetchBlock to FetchFunc with a fixed entity set.
+func FetchEVM(s *rpc.Scheduler, entities []string) FetchFunc {
+	return func(ctx context.Context, cursor int64) (engine.RowBundle, rpc.PhaseStat, error) {
+		return evm.FetchBlock(ctx, s, cursor, entities)
+	}
+}
+
+// RunBackfill drains a bounded source with a worker pool (mirror run_stream).
+func (r *Runner) RunBackfill(ctx context.Context, src planner.CursorSource) Stats {
+	start := time.Now()
+	workers := r.cfg.Concurrency
+	if workers <= 0 {
+		workers = r.cfg.MaxInflight
+		if workers < 1 {
+			workers = 4
+		}
+	}
+	type job struct{ cursor int64 }
+	jobs := make(chan job, workers*2)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	stats := Stats{}
+	sinkGate := make(chan struct{}, r.cfg.SinkInflightCursors)
+
+	worker := func() {
+		defer wg.Done()
+		for j := range jobs {
+			out := r.processOne(ctx, j.cursor, sinkGate)
+			mu.Lock()
+			if out.Success {
+				stats.Processed++
+			} else {
+				stats.Failed++
+			}
+			stats.Rows += int64(out.MessageCount)
+			mu.Unlock()
+		}
+	}
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go worker()
+	}
+	for {
+		c, ok, err := src.NextCursor(ctx)
+		if err != nil || !ok {
+			break
+		}
+		select {
+		case jobs <- job{cursor: c}:
+		case <-ctx.Done():
+			break
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	stats.Took = time.Since(start)
+	return stats
+}
+
+func (r *Runner) processOne(ctx context.Context, cursor int64, gate chan struct{}) engine.Outcome {
+	t0 := time.Now()
+	out := engine.Outcome{Cursor: cursor}
+	// Backpressure at cursor boundary (mirror sink_gate semaphore).
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-ctx.Done():
+		out.Error = ctx.Err().Error()
+		return out
+	}
+	fetchT := time.Now()
+	bundle, stat, err := r.fetch(ctx, cursor)
+	out.Timings.FetchMs = float64(time.Since(fetchT).Microseconds()) / 1000.0
+	out.Timings.RPCMs = stat.RPCMs
+	out.Timings.RPCQueueMs = stat.RPCQueueMs
+	out.Timings.RPCRequests = stat.RPCRequests
+	if err != nil {
+		if r.wm != nil {
+			r.wm.MarkFailed(cursor)
+		}
+		if r.log != nil {
+			r.log.Warn("engine.cursor_failed", "cursor", cursor, "error", err.Error())
+		}
+		out.Error = err.Error()
+		return out
+	}
+	// Sink fan-out per entity (non-EOS path; EOS lands in batch 3).
+	enqT := time.Now()
+	count := 0
+	for entity, rows := range bundle {
+		topic, ok := r.topics[entity]
+		if !ok || len(rows) == 0 {
+			continue
+		}
+		count += len(rows)
+		rowsAny := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			if row == nil {
+				continue
+			}
+			rowsAny = append(rowsAny, map[string]any(row))
+		}
+		sctx, cancel := context.WithTimeout(ctx, r.cfg.SinkTimeout)
+		w, serr := r.sink.Send(sctx, topic, rowsAny)
+		cancel()
+		if serr != nil {
+			if r.wm != nil {
+				r.wm.MarkFailed(cursor)
+			}
+			out.Error = serr.Error()
+			return out
+		}
+		if w != nil {
+			wctx, wcancel := context.WithTimeout(ctx, r.cfg.SinkTimeout)
+			werr := w.Wait(wctx)
+			wcancel()
+			if werr != nil {
+				if r.wm != nil {
+					r.wm.MarkFailed(cursor)
+				}
+				out.Error = werr.Error()
+				return out
+			}
+		}
+	}
+	out.Timings.SinkEnqueueMs = float64(time.Since(enqT).Microseconds()) / 1000.0
+	out.MessageCount = count
+	out.Success = true
+	if r.wm != nil {
+		if r.wm.MarkEmitted(cursor) != nil {
+			// contiguous advance already handled inside manager
+		}
+		r.wm.MarkCompleted(cursor)
+	}
+	if r.log != nil {
+		r.log.Info("engine.processed", "cursor", cursor, "rows", count,
+			"fetch_ms", round1(out.Timings.FetchMs), "total_ms", round1(float64(time.Since(t0).Microseconds())/1000.0))
+	}
+	return out
+}
+
+func round1(v float64) float64 { return float64(int(v*10)) / 10 }

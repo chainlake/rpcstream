@@ -40,6 +40,8 @@ deterministic core contracts. Realtime/backfill execution lands in batch 2.`,
 	root.AddCommand(configValidateCmd())
 	root.AddCommand(configPrintCmd())
 	root.AddCommand(planCmd())
+	root.AddCommand(runCmd())
+	root.AddCommand(benchmarkCmd())
 	root.AddCommand(versionCmd())
 	return root
 }
@@ -139,7 +141,7 @@ func versionCmd() *cobra.Command {
 		Use:   "version",
 		Short: "Print version",
 		Run: func(_ *cobra.Command, _ []string) {
-			fmt.Println("rpcstream-go batch-1 (config+core contracts)")
+			fmt.Println("rpcstream-go batch-2 (rpc+scheduler+evm+runner+blackhole)")
 		},
 	}
 }
