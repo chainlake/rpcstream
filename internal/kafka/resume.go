@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -162,7 +163,7 @@ func (r *ResumeClient) Checkpoint(ctx context.Context, reg *Registry, topic stri
 		return nil, nil
 	}
 	key := checkpoint.Key(id)
-	for _, tail := range []int64{1, 500, -1} {
+	for _, tail := range []int64{-1} {
 		starts := map[string]map[int32]kgo.Offset{}
 		assign := map[int32]kgo.Offset{}
 		for _, p := range parts {
@@ -208,10 +209,43 @@ func (r *ResumeClient) scanCheckpoint(ctx context.Context, assign map[string]map
 	defer cl.Close()
 	done := map[int32]bool{}
 	var latest []byte
+	// Pre-mark partitions that are already at/above high (empty tail after compaction).
+	for p, w := range wm {
+		if st, ok := assign[topic][p]; ok && st.EpochOffset().Offset >= w[1] {
+			done[p] = true
+		}
+	}
 	for len(done) < len(assign[topic]) {
-		fetches := cl.PollFetches(ctx)
+		// Short poll so a gap-filled tail (e.g. assign at high-1 on a compacted
+		// topic where high-1 doesn't exist) doesn't block for the full boot
+		// timeout. 2s is enough for local redpanda / 10ms for remote.
+		pollCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		fetches := cl.PollFetches(pollCtx)
+		cancel()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if pollCtx.Err() == context.DeadlineExceeded && len(fetches) == 0 {
+			// No data in this poll window: check if we've reached high via
+			// metadata (high may have moved, but we already have it). For
+			// checkpoint scan, reaching high without data means the tail
+			// slice was empty (compacted away) — treat as done for this tail,
+			// outer loop will try a larger tail.
+			for p := range assign[topic] {
+				if _, ok := done[p]; !ok {
+					// If we assigned at or beyond high, we're done; otherwise
+					// this tail simply didn't contain the key, return nil to try
+					// next tail (but we only have full scan now, so return).
+					if assign[topic][p].EpochOffset().Offset >= wm[p][1] {
+						done[p] = true
+					}
+				}
+			}
+			if len(done) < len(assign[topic]) {
+				// Full scan should have returned data; if not, break to avoid hang.
+				break
+			}
+			continue
 		}
 		if errs := fetches.Errors(); len(errs) > 0 {
 			for _, e := range errs {
@@ -223,10 +257,6 @@ func (r *ResumeClient) scanCheckpoint(ctx context.Context, assign map[string]map
 			if rec.Topic != topic {
 				return
 			}
-			high := wm[rec.Partition][1]
-			if rec.Offset >= high-1 {
-				done[rec.Partition] = true
-			}
 			if rec.Key == nil || rec.Value == nil {
 				return
 			}
@@ -235,13 +265,12 @@ func (r *ResumeClient) scanCheckpoint(ctx context.Context, assign map[string]map
 			}
 			latest = append([]byte{}, rec.Value...)
 		})
+		// Compacted topics have gaps: the last record's offset can be < high-1.
+		// Mark a partition done when we've fetched up to its high watermark
+		// (broker-reported HighWatermark == known high), not when we see high-1.
 		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-			if len(p.Records) == 0 {
-				// A partition with no new data but an assigned start at/after
-				// high is done (empty tail slice).
-				if st, ok := assign[topic][p.Partition]; ok && st.EpochOffset().Offset >= wm[p.Partition][1] {
-					done[p.Partition] = true
-				}
+			if p.HighWatermark >= int64(wm[p.Partition][1]) {
+				done[p.Partition] = true
 			}
 		})
 		// Safety: partitions that never yield (e.g. compacted-away tail) must
@@ -361,10 +390,6 @@ func (s *StateLoader) Load(ctx context.Context, committed *int64) (map[int64]wat
 				return
 			}
 			positions[rec.Partition] = rec.Offset + 1
-			high := wm[rec.Partition][1]
-			if rec.Offset >= high-1 {
-				done[rec.Partition] = true
-			}
 			row, err := decodeResumeRow(s.reg, s.topic, WatermarkStateSchema(), rec.Value)
 			if err != nil {
 				return
@@ -384,6 +409,13 @@ func (s *StateLoader) Load(ctx context.Context, committed *int64) (map[int64]wat
 				st := watermark.ExternalState{Cursor: cursor, Status: status, UpdatedAtMs: updated}
 				s.seen[k] = st
 				delta[cursor] = st
+			}
+		})
+		// Compacted topics have gaps: HighWatermark == known high means we've
+		// fetched up to the end regardless of whether we saw high-1.
+		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+			if p.HighWatermark >= int64(wm[p.Partition][1]) {
+				done[p.Partition] = true
 			}
 		})
 	}
