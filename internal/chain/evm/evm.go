@@ -79,6 +79,7 @@ func decVal(v *int64) any {
 func ParseBlock(block map[string]any) map[string]any {
 	txs, _ := block["transactions"].([]any)
 	return map[string]any{
+		"type":              "block",
 		"number":            decVal(HexToDec(block["number"])),
 		"hash":              hexStr(block["hash"]),
 		"parent_hash":       hexStr(block["parentHash"]),
@@ -118,6 +119,7 @@ func ParseTransactions(block map[string]any) []map[string]any {
 			continue
 		}
 		out = append(out, map[string]any{
+			"type":                     "transaction",
 			"hash":                     hexStr(tx["hash"]),
 			"block_hash":               bhash,
 			"transaction_index":        i,

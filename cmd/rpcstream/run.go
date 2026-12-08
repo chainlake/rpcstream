@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/chainlake/rpcstream/internal/checkpoint"
 	"github.com/chainlake/rpcstream/internal/config"
 	"github.com/chainlake/rpcstream/internal/planner"
 	"github.com/chainlake/rpcstream/internal/rpc"
@@ -18,6 +19,11 @@ import (
 	"github.com/chainlake/rpcstream/internal/tracker"
 	"github.com/chainlake/rpcstream/internal/watermark"
 )
+
+type logIface interface {
+	Info(string, ...any)
+	Warn(string, ...any)
+}
 
 func schedulerFromRT(rt *config.RuntimeConfig, cfg *config.PipelineConfig) *rpc.Scheduler {
 	scfg := rpc.DefaultSchedulerConfig()
@@ -45,8 +51,81 @@ func schedulerFromRT(rt *config.RuntimeConfig, cfg *config.PipelineConfig) *rpc.
 	return rpc.NewScheduler(client, scfg)
 }
 
+// wireRunner builds scheduler + watermark (+file-checkpoint resume) + runner.
+// Returns runner, cursor source thunk, file store (nil for kafka mode) and resume cursor.
+func wireRunner(rt *config.RuntimeConfig, cfg *config.PipelineConfig, log logIface, sched *rpc.Scheduler) (*runner.Runner, *watermark.Manager, *checkpoint.FileStore, *int64, error) {
+	id := watermark.Identity{
+		Pipeline: rt.PipelineName, ChainUID: rt.ChainUID, ChainType: rt.ChainType,
+		Network: rt.Network, Mode: rt.PipelineMode, PrimaryUnit: "block", Entities: rt.Entities,
+	}
+	cid := checkpoint.Identity{
+		Pipeline: id.Pipeline, ChainUID: id.ChainUID, ChainType: id.ChainType,
+		Network: id.Network, Mode: id.Mode, PrimaryUnit: id.PrimaryUnit, Entities: id.Entities,
+	}
+	var store *checkpoint.FileStore
+	var resume *int64
+	if rt.SinkType == "parquet_s3" || rt.SinkType == "databricks" {
+		path := "./data/checkpoint.json"
+		if rt.SinkType == "parquet_s3" && rt.S3 != nil && rt.S3.CheckpointPath != "" {
+			path = rt.S3.CheckpointPath
+		}
+		if rt.SinkType == "databricks" && rt.Databricks != nil && rt.Databricks.CheckpointPath != "" {
+			path = rt.Databricks.CheckpointPath
+		}
+		// Secrets never come from the file for paths either: allow env override.
+		if env := os.Getenv("CHECKPOINT_PATH"); env != "" {
+			path = env
+		}
+		store = checkpoint.NewFileStore(path)
+		rec, err := store.Load(cid)
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("load checkpoint: %w", err)
+		}
+		if rec != nil {
+			c := rec.Cursor
+			resume = &c
+			log.Info("checkpoint.loaded", "path", path, "cursor", c, "status", rec.Status)
+		}
+		_ = cfg
+	}
+	wm := watermark.NewManager(id, resume, rt.Checkpoint.MaxGapAgeSec, rt.Checkpoint.MaxGapCount,
+		rt.Checkpoint.MaxPendingCompleted, rt.Checkpoint.StatePersistWindow)
+	// Batch 3 sink: blackhole proves the loop; kafka/parquet land in batch 4.
+	// Non-blackhole sink types still run against blackhole with a warning so
+	// realtime plumbing is testable without brokers.
+	var snk sink.Interface = sink.NewBlackhole()
+	if rt.SinkType != "blackhole" && rt.SinkType != "kafka" && rt.SinkType != "parquet_s3" && rt.SinkType != "databricks" {
+		return nil, nil, nil, nil, fmt.Errorf("unknown sink %q", rt.SinkType)
+	}
+	if rt.SinkType != "blackhole" {
+		log.Warn("sink.blackhole_standin", "configured", rt.SinkType, "note", "batch-4 wires the real sink; running on blackhole")
+	}
+	topics := map[string]string{}
+	for e, t := range rt.Topics.Main {
+		topics[e] = t
+	}
+	r := runner.New(runner.Config{
+		Concurrency: rt.Engine.Concurrency, MaxInflight: rt.Engine.MaxInflight,
+		SinkTimeout: 300 * time.Second, SinkCooldown: 15 * time.Second,
+		SinkInflightCursors: rt.Engine.SinkInflightCursors,
+	}, sched, runner.FetchEVM(sched, rt.Internal), snk, topics, wm, nilLogger(log))
+	r.WithDLQ(&runner.DLQConfig{
+		Topic: rt.Topics.DLQ, Chain: rt.ChainName, Network: rt.Network,
+		Pipeline: rt.PipelineName, MaxRetry: 0,
+	})
+	if store != nil {
+		cidCopy := cid
+		r.OnAdvance = func(cursor int64) {
+			_ = store.Save(&checkpoint.Record{
+				Cursor: cursor, Status: "running",
+				UpdatedAtMs: nowMs(), Identity: cidCopy,
+			})
+		}
+	}
+	return r, wm, store, resume, nil
+}
+
 func runCmd() *cobra.Command {
-	var from, to string
 	var sinkName string
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -63,41 +142,41 @@ func runCmd() *cobra.Command {
 			return runRealtime(rt, log)
 		},
 	}
-	cmd.Flags().StringVar(&from, "from", "", "override pipeline.from (chainhead|checkpoint|<int>)")
-	cmd.Flags().StringVar(&to, "to", "", "reserved for bounded runs")
 	cmd.Flags().StringVar(&sinkName, "sink", "", "override sink (blackhole|kafka|parquet_s3)")
 	return cmd
 }
 
-func runRealtime(rt *config.RuntimeConfig, log interface {
-	Info(string, ...any)
-	Warn(string, ...any)
-}) error {
+func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	sched := schedulerFromRT(rt, mustCfg())
-	_ = sched
-	// Batch 2 supports blackhole + bounded backfill fully; realtime streams
-	// through the same runner once a tracker head is available.
-	if rt.PipelineMode == "backfill" {
-		return runBackfillRange(ctx, rt, sched, log)
+	cfg := mustCfg()
+	sched := schedulerFromRT(rt, cfg)
+	r, wm, _, resume, err := wireRunner(rt, cfg, log, sched)
+	if err != nil {
+		return err
 	}
-	// Realtime: poll head briefly to prove tracker wiring, then stream.
+	if rt.PipelineMode == "backfill" {
+		return runBackfillRange(ctx, rt, sched, r, wm, log)
+	}
 	tr := tracker.New(sched, time.Duration(rt.Tracker.PollInterval*float64(time.Second)))
-	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	_ = tctx
-	_ = tr
-	cancel()
-	log.Warn("realtime.streaming_skeleton",
-		"note", "batch-2 realtime loop lands after kafka sink (batch-3); use `run-backfill` for e2e",
-		"tracker_poll_sec", rt.Tracker.PollInterval)
-	return fmt.Errorf("realtime streaming not yet wired in batch-2 (tracker OK, runner needs kafka sink from batch-3)")
+	tctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go tr.Run(tctx)
+	src := planner.NewRealtime(tr, rt.StartCursor, resume)
+	log.Info("realtime.start",
+		"pipeline", rt.PipelineName, "chain", rt.NetworkLabel,
+		"start", fmt.Sprintf("%v", rt.StartCursor), "resume", resumeVal(resume))
+	stats := r.RunRealtime(ctx, src)
+	cur := wm.Cursor()
+	log.Info("realtime.stopped",
+		"processed", stats.Processed, "failed", stats.Failed, "rows", stats.Rows,
+		"watermark", resumeVal(cur))
+	return nil
 }
 
 func mustCfg() *config.PipelineConfig {
 	cfg, _, _, err := loadCfg()
 	if err != nil {
-		// schedulerFromRT is called after loadCfg; this is defensive.
 		panic(err)
 	}
 	return cfg
@@ -108,7 +187,7 @@ func benchmarkCmd() *cobra.Command {
 	var workers int
 	cmd := &cobra.Command{
 		Use:   "run-backfill",
-		Short: "Bounded backfill to blackhole (e2e engine proof, mirrors benchmark --sink blackhole)",
+		Short: "Bounded backfill to sink (e2e engine proof, mirrors benchmark --sink blackhole)",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			_, rt, log, err := loadCfg()
 			if err != nil {
@@ -127,7 +206,13 @@ func benchmarkCmd() *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
-			return runBackfillRange(ctx, rt, schedulerFromRT(rt, mustCfg()), log)
+			cfg := mustCfg()
+			sched := schedulerFromRT(rt, cfg)
+			r, wm, _, _, err := wireRunner(rt, cfg, log, sched)
+			if err != nil {
+				return err
+			}
+			return runBackfillRange(ctx, rt, sched, r, wm, log)
 		},
 	}
 	cmd.Flags().Int64Var(&from, "from", 0, "start cursor (overrides pipeline.from)")
@@ -136,10 +221,7 @@ func benchmarkCmd() *cobra.Command {
 	return cmd
 }
 
-func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, sched *rpc.Scheduler, log interface {
-	Info(string, ...any)
-	Warn(string, ...any)
-}) error {
+func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, _ *rpc.Scheduler, r *runner.Runner, wm *watermark.Manager, log logIface) error {
 	var start int64
 	switch v := rt.StartCursor.(type) {
 	case int64:
@@ -149,26 +231,14 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, sched *rpc.
 	default:
 		return fmt.Errorf("backfill needs integer start, got %v", rt.StartCursor)
 	}
+	// Resume: checkpoint cursor+1 wins over pipeline.from (mirror build_cursor_source).
+	if cur := wm.Cursor(); cur != nil && *cur+1 > start {
+		start = *cur + 1
+	}
 	src, err := planner.NewBackfill(start, *rt.EndCursor)
 	if err != nil {
 		return err
 	}
-	id := watermark.Identity{
-		Pipeline: rt.PipelineName, ChainUID: rt.ChainUID, ChainType: rt.ChainType,
-		Network: rt.Network, Mode: rt.PipelineMode, PrimaryUnit: "block", Entities: rt.Entities,
-	}
-	wm := watermark.NewManager(id, nil, rt.Checkpoint.MaxGapAgeSec, rt.Checkpoint.MaxGapCount,
-		rt.Checkpoint.MaxPendingCompleted, rt.Checkpoint.StatePersistWindow)
-	bh := sink.NewBlackhole()
-	topics := map[string]string{}
-	for e, t := range rt.Topics.Main {
-		topics[e] = t
-	}
-	r := runner.New(runner.Config{
-		Concurrency: rt.Engine.Concurrency, MaxInflight: rt.Engine.MaxInflight,
-		SinkTimeout: 300 * time.Second, SinkCooldown: 15 * time.Second,
-		SinkInflightCursors: rt.Engine.SinkInflightCursors,
-	}, sched, runner.FetchEVM(sched, rt.Internal), bh, topics, wm, nilLogger(log))
 	stats := r.RunBackfill(ctx, src)
 	cur := wm.Cursor()
 	var curVal int64 = -1
@@ -177,8 +247,7 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, sched *rpc.
 	}
 	log.Info("backfill.done",
 		"processed", stats.Processed, "failed", stats.Failed, "rows", stats.Rows,
-		"took_ms", stats.Took.Milliseconds(), "watermark", curVal,
-		"sink_messages", bh.Messages)
+		"took_ms", stats.Took.Milliseconds(), "watermark", curVal)
 	if stats.Failed > 0 {
 		return fmt.Errorf("backfill completed with %d failed cursors (watermark=%d)", stats.Failed, curVal)
 	}
@@ -187,3 +256,12 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, sched *rpc.
 	}
 	return nil
 }
+
+func resumeVal(v *int64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func nowMs() int64 { return time.Now().UnixMilli() }

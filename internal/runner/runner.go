@@ -51,6 +51,10 @@ type Runner struct {
 	topics map[string]string
 	wm     *watermark.Manager
 	log    *logger.Logger
+	dlq    *DLQConfig
+	// OnAdvance fires after the watermark advances past cursor (used by the
+	// file-checkpoint writer; Kafka mode persists via watermark topics).
+	OnAdvance func(cursor int64)
 }
 
 // New wires the runner. topics maps entity->kafka topic (or blackhole topic).
@@ -68,6 +72,12 @@ func New(cfg Config, sched *rpc.Scheduler, fetch FetchFunc, s sink.Interface, to
 		cfg.SinkCooldown = 15 * time.Second
 	}
 	return &Runner{cfg: cfg, sched: sched, fetch: fetch, sink: s, topics: topics, wm: wm, log: log}
+}
+
+// WithDLQ attaches best-effort DLQ delivery (mirror engine _send_dlq).
+func (r *Runner) WithDLQ(d *DLQConfig) *Runner {
+	r.dlq = d
+	return r
 }
 
 // FetchEVM adapts evm.FetchBlock to FetchFunc with a fixed entity set.
@@ -154,10 +164,12 @@ func (r *Runner) processOne(ctx context.Context, cursor int64, gate chan struct{
 		if r.log != nil {
 			r.log.Warn("engine.cursor_failed", "cursor", cursor, "error", err.Error())
 		}
+		r.emitDLQ(ctx, "unknown", cursor, "rpc", "RpcError", err.Error(), nil, nil)
 		out.Error = err.Error()
 		return out
 	}
-	// Sink fan-out per entity (non-EOS path; EOS lands in batch 3).
+	bundle = finalizeRows(bundle)
+	// Sink fan-out per entity (non-EOS path; EOS lands in batch 4).
 	enqT := time.Now()
 	count := 0
 	for entity, rows := range bundle {
@@ -203,7 +215,9 @@ func (r *Runner) processOne(ctx context.Context, cursor int64, gate chan struct{
 		if r.wm.MarkEmitted(cursor) != nil {
 			// contiguous advance already handled inside manager
 		}
-		r.wm.MarkCompleted(cursor)
+		if adv := r.wm.MarkCompleted(cursor); adv != nil && r.OnAdvance != nil {
+			r.OnAdvance(*adv)
+		}
 	}
 	if r.log != nil {
 		r.log.Info("engine.processed", "cursor", cursor, "rows", count,
