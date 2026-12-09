@@ -445,7 +445,7 @@ func (s *Sink) pushKuma(first, last int64, rows int) {
 	}
 	full := u + sep + query
 	if s.logger != nil {
-		s.logger.Info("kuma.push", "url", full, "msg", msg, "ping", ping)
+		s.logger.Debug("kuma.push", "url", full, "msg", msg, "ping", ping)
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
