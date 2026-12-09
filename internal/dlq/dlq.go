@@ -481,12 +481,12 @@ func BuildRetry(prev Record, errorType, errorMessage string, payload any, fctx m
 		ErrorType: errorType, ErrorMessage: errorMessage,
 		Payload: payload, Context: fctx,
 		RetryCount: retryCount, MaxRetry: maxRetry,
-		Status: status,
-		FirstSeenAt: firstSeen,
+		Status:        status,
+		FirstSeenAt:   firstSeen,
 		LastAttemptAt: &nowMs,
-		NextRetryAt: nextRetry,
-		IngestTs: &nowMs,
-		RecordID: id,
+		NextRetryAt:   nextRetry,
+		IngestTs:      &nowMs,
+		RecordID:      id,
 	})
 }
 
@@ -533,12 +533,12 @@ func BuildResolved(prev Record, nowMs int64) Record {
 		ErrorType: errType, ErrorMessage: errMsg,
 		Payload: payload, Context: fctx,
 		RetryCount: toInt(prev["retry_count"]), MaxRetry: toInt(prev["max_retry"]),
-		Status: Resolved,
-		FirstSeenAt: firstSeen,
+		Status:        Resolved,
+		FirstSeenAt:   firstSeen,
 		LastAttemptAt: &nowMs,
-		NextRetryAt: nil,
-		IngestTs: &nowMs,
-		RecordID: id,
+		NextRetryAt:   nil,
+		IngestTs:      &nowMs,
+		RecordID:      id,
 	})
 }
 

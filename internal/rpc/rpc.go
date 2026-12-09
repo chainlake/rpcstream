@@ -130,13 +130,13 @@ func (e *ResponseError) LogFields() map[string]any {
 	}
 	if details, ok := e.Data["details"].(map[string]any); ok {
 		for src, dst := range map[string]string{
-			"networkId": "network_id",
-			"projectId": "project_id",
-			"upstreams": "upstreams_total",
+			"networkId":  "network_id",
+			"projectId":  "project_id",
+			"upstreams":  "upstreams_total",
 			"durationMs": "duration_ms",
-			"retries":   "retries",
-			"attempts":  "attempts",
-			"hedges":    "hedges",
+			"retries":    "retries",
+			"attempts":   "attempts",
+			"hedges":     "hedges",
 		} {
 			if v, ok := details[src]; ok {
 				fields[dst] = v

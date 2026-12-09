@@ -12,7 +12,9 @@ import (
 )
 
 // helper helpers
-func topicAddr(v string) string { return "0x" + strings.Repeat("0", 24) + strings.TrimPrefix(strings.ToLower(v), "0x") }
+func topicAddr(v string) string {
+	return "0x" + strings.Repeat("0", 24) + strings.TrimPrefix(strings.ToLower(v), "0x")
+}
 func word(v int) string { return "0x" + fmt.Sprintf("%064x", v) }
 func erc1155BatchData(ids, vals []int) string {
 	idsOffset := 64
@@ -126,7 +128,7 @@ func TestEVMDecoderAcceptsCamelCase(t *testing.T) {
 			"transactionIndex": "37", "blockHash": "0xcf633128184ebee354eaf34d05e4a12dde54399bf4b6a543fafea36c6747ccbd",
 			"blockNumber": "95875358", "blockTimestamp": "1777696810",
 			"address": "0x4829a1d1fb6ded1f81d26868ab8976648baf9893",
-			"data": "0x000000000000000000000000000000000000000000000001b60ab9b0ef2e8733",
+			"data":    "0x000000000000000000000000000000000000000000000001b60ab9b0ef2e8733",
 			"topics": []any{
 				evm.TransferTopic,
 				"0x00000000000000000000000035e5604202490c6ada0753bf02ad02f3e53d6ddd",

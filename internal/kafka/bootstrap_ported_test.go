@@ -83,9 +83,9 @@ func TestBuildTopicSchemas_IncludesMainAndSystemTopics(t *testing.T) {
 	schemas[rt.Topics.WatermarkState] = WatermarkStateSchema()
 
 	expected := map[string]bool{
-		rt.Topics.Main["block"]: true,
-		rt.Topics.DLQ:           true,
-		rt.Topics.Checkpoint:    true,
+		rt.Topics.Main["block"]:  true,
+		rt.Topics.DLQ:            true,
+		rt.Topics.Checkpoint:     true,
 		rt.Topics.WatermarkState: true,
 	}
 	// trace may or may not be in rt.Topics.Main depending on resolver internal entities; just check superset

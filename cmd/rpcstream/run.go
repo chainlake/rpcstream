@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/chainlake/rpcstream/internal/chain"
 	"github.com/chainlake/rpcstream/internal/checkpoint"
 	"github.com/chainlake/rpcstream/internal/config"
+	"github.com/chainlake/rpcstream/internal/health"
 	"github.com/chainlake/rpcstream/internal/kafka"
 	"github.com/chainlake/rpcstream/internal/logger"
 	"github.com/chainlake/rpcstream/internal/planner"
@@ -234,6 +237,17 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	w.runner.WithTracer(obsHandles.Tracer("rpcstream"))
 	if rt.PipelineMode == "backfill" {
 		return runBackfillRange(ctx, rt, sched, w.runner, w.wm, log)
+	}
+	// Health endpoint for Uptime Kuma (mirrors Python serve_health):
+	// GET /healthz -> {"status","uptime_sec","watermark_cursor",...}.
+	// HEALTH_PORT=0 disables it (prefect-worker sets 0).
+	healthSrv := startHealthServer(ctx, w, log)
+	if healthSrv != nil {
+		defer func() {
+			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = healthSrv.Shutdown(cctx)
+		}()
 	}
 	// Kafka maintenance: external state refresh + checkpoint flush + tombstones
 	// (mirror WatermarkManager._refresh_loop/_flush_loop/_write_tombstones).
@@ -495,3 +509,34 @@ func storageMaintenance(ctx context.Context, rt *config.RuntimeConfig, w *wired,
 }
 
 func nowMs() int64 { return time.Now().UnixMilli() }
+
+// startHealthServer mirrors Python's serve_health(engine) background task:
+// GET /healthz -> commit watermark + lag + stall detection (Uptime Kuma target).
+// HEALTH_PORT=0 disables it (prefect-worker sets 0). Returns nil when disabled.
+func startHealthServer(ctx context.Context, w *wired, log logIface) *health.Server {
+	port := 8080
+	if v := strings.TrimSpace(os.Getenv("HEALTH_PORT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			log.Warn("health.bad_port", "HEALTH_PORT", v, "error", err.Error())
+			return nil
+		}
+		port = n
+	}
+	srv := health.New(port, func() *int64 {
+		if w == nil || w.wm == nil {
+			return nil
+		}
+		return w.wm.Cursor()
+	})
+	if srv == nil {
+		return nil
+	}
+	go func() {
+		if err := srv.Start(); err != nil {
+			log.Warn("health.serve_failed", "error", err.Error())
+		}
+	}()
+	srv.SetReady(true)
+	return srv
+}

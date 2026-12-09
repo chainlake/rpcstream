@@ -169,7 +169,7 @@ func TestClientBlockNotReadyClassification(t *testing.T) {
 				"code":    -32603,
 				"message": "upstream does not have the requested block yet",
 				"data": map[string]any{
-					"code": "ErrUpstreamsExhausted",
+					"code":    "ErrUpstreamsExhausted",
 					"details": map[string]any{"networkId": "evm:56", "projectId": "main", "upstreams": 30, "durationMs": 1318},
 					"cause": []any{
 						map[string]any{"code": "ErrUpstreamBlockUnavailable", "message": "upstream does not have the requested block yet", "details": map[string]any{"latestBlock": 100924465, "finalizedBlock": 100924464}},

@@ -13,8 +13,8 @@ func TestBuildUnifiedRecordFields(t *testing.T) {
 		Chain: "evm", Network: "bsc-mainnet", Pipeline: "bsc_mainnet_ingestion",
 		Entity: "transaction", Cursor: ptr(90000100), Stage: "processor",
 		ErrorType: "DecodeError", ErrorMessage: "bad payload",
-		Payload: map[string]any{"type": "transaction", "hash": "0x1"},
-		Context: map[string]any{"request": map[string]any{"rpc": "block"}},
+		Payload:    map[string]any{"type": "transaction", "hash": "0x1"},
+		Context:    map[string]any{"request": map[string]any{"rpc": "block"}},
 		RetryCount: 0, MaxRetry: 3, Status: dlq.Pending,
 		FirstSeenAt: &now, LastAttemptAt: &now, IngestTs: &now,
 	})
@@ -63,14 +63,14 @@ func TestBuildLargePayloadPreview(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		large[i] = map[string]any{
 			"transactionHash": strings.Repeat("0x", 1) + strings.Repeat("a", 2),
-			"logs": []any{map[string]any{"data": "0x" + strings.Repeat("a", 2000)}},
+			"logs":            []any{map[string]any{"data": "0x" + strings.Repeat("a", 2000)}},
 		}
 	}
 	// Actually need transactionHash like 0xi and logs data 2000 a's
 	for i := 0; i < 20; i++ {
 		large[i] = map[string]any{
 			"transactionHash": "0x" + strings.Repeat("a", 1),
-			"logs": []any{map[string]any{"data": "0x" + strings.Repeat("a", 2000)}},
+			"logs":            []any{map[string]any{"data": "0x" + strings.Repeat("a", 2000)}},
 		}
 	}
 	// Use the earlier large but simpler for test: we need preview truncation <520

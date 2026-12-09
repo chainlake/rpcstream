@@ -12,7 +12,7 @@ var expectedSchedulerMetrics = map[string]bool{
 	"rpcstream_scheduler_current_limit":         true,
 	"rpcstream_scheduler_circuit_breaker_state": true,
 	// Python also exposes: failure_rate, consecutive
-	"rpcstream_scheduler_circuit_breaker_failure_rate":       true,
+	"rpcstream_scheduler_circuit_breaker_failure_rate":         true,
 	"rpcstream_scheduler_circuit_breaker_consecutive_failures": true,
 }
 

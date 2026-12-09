@@ -232,7 +232,7 @@ func decodeUint256Array(data string, index int) []any {
 	if start+64 > len(body) {
 		return nil
 	}
-	lengthStr := hexToDecimalString("0x" + body[start : start+64])
+	lengthStr := hexToDecimalString("0x" + body[start:start+64])
 	if lengthStr == "" {
 		return nil
 	}
@@ -255,7 +255,7 @@ func decodeUint256Array(data string, index int) []any {
 		if cur+64 > len(body) {
 			break
 		}
-		s := hexToDecimalString("0x" + body[cur : cur+64])
+		s := hexToDecimalString("0x" + body[cur:cur+64])
 		if s == "" {
 			break
 		}

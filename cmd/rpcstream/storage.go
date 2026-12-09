@@ -24,6 +24,8 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 		Name: rt.SinkType, ChainSlug: rt.NetworkLabel,
 		CheckpointID: cid, DLQTopic: rt.Topics.DLQ,
 		Logger: log,
+		// Uptime Kuma push monitor heartbeat (fire-and-forget after flush).
+		KumaPushURL: strings.TrimSpace(os.Getenv("KUMA_PUSH_URL")),
 	}
 	if rt.SinkType == "parquet_s3" {
 		c := cfg.S3

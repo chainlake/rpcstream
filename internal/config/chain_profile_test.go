@@ -210,7 +210,7 @@ func TestBuildErpcEndpointUsesChainProfileLookup(t *testing.T) {
 	chainProfilesEnv(t)
 	cfg := &config.PipelineConfig{
 		Chain: config.ChainConfig{Name: "bsc", Network: "mainnet"},
-		Erpc: config.ErpcConfig{ProjectID: "main", BaseURL: "http://localhost:30040"},
+		Erpc:  config.ErpcConfig{ProjectID: "main", BaseURL: "http://localhost:30040"},
 	}
 	// Ensure CHAIN_PROFILES_PATH set.
 	got := config.BuildErpcEndpoint(cfg)
@@ -225,7 +225,7 @@ func TestBuildErpcEndpointOverrideViaEnv(t *testing.T) {
 	t.Setenv("ERPC_BASE_URL", "http://override:4000")
 	cfg := &config.PipelineConfig{
 		Chain: config.ChainConfig{Name: "bsc", Network: "mainnet"},
-		Erpc: config.ErpcConfig{ProjectID: "main", BaseURL: "http://localhost:30040"},
+		Erpc:  config.ErpcConfig{ProjectID: "main", BaseURL: "http://localhost:30040"},
 	}
 	got := config.BuildErpcEndpoint(cfg)
 	want := "http://override:4000/main/evm/56"

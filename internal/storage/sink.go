@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -169,6 +170,11 @@ type Sink struct {
 	topicToEntity   map[string]string
 	startOnce       sync.Once
 	logger          Logger
+	// kumaPushURL mirrors Python's KUMA_PUSH_URL: after each successful
+	// flush, fire-and-forget GET url?status=up&msg=blocks <first>-<last>&ping=<ms>.
+	// Empty disables. Never blocks ingestion.
+	kumaPushURL string
+	lastFlushTs time.Time
 	// totalBuffered is the sum of rows across all entity buffers; it bounds
 	// peak RSS independently of flush_interval_sec. A long flush interval
 	// (databricks: 600s) would otherwise accumulate ~50 blocks x 4 entities
@@ -201,6 +207,8 @@ type SinkConfig struct {
 	Logger        Logger
 	// MaxTotalRows caps rows buffered across all entities (0 = default 50k).
 	MaxTotalRows int
+	// KumaPushURL mirrors Python's KUMA_PUSH_URL (push monitor heartbeat).
+	KumaPushURL string
 }
 
 func NewSink(cfg SinkConfig) *Sink {
@@ -222,7 +230,7 @@ func NewSink(cfg SinkConfig) *Sink {
 		flushMaxRows: cfg.FlushMaxRows, flushMaxBlock: cfg.FlushMaxBlock,
 		flushInterval: cfg.FlushInterval, checkpoint: cfg.Checkpoint,
 		checkpointID: cfg.CheckpointID, checkpointKey: cfg.CheckpointKey, dlqTopic: cfg.DLQTopic,
-		logger: cfg.Logger, maxTotalRows: maxTotal,
+		logger: cfg.Logger, maxTotalRows: maxTotal, kumaPushURL: strings.TrimSpace(cfg.KumaPushURL),
 	}
 }
 
@@ -366,6 +374,9 @@ func (s *Sink) FlushAll(ctx context.Context, only ...string) error {
 	}
 	s.mu.Unlock()
 	var firstErr error
+	var totalRows int
+	var firstCursor, lastCursor int64
+	var haveRange bool
 	for entity, buf := range pending {
 		dlog("flush-entity-start", "entity", entity, "rows", len(buf.rows), "range", fmt.Sprintf("%d-%d", buf.first, buf.last))
 		body, err := EncodeRows(entity, buf.rows)
@@ -394,8 +405,64 @@ func (s *Sink) FlushAll(ctx context.Context, only ...string) error {
 			s.logger.Debug("storage.flushed", "entity", entity, "key", key, "rows", len(buf.rows), "bytes", len(body))
 		}
 		dlog("flush-entity-done", "entity", entity)
+		totalRows += len(buf.rows)
+		if !haveRange || buf.first < firstCursor {
+			firstCursor = buf.first
+		}
+		if !haveRange || buf.last > lastCursor {
+			lastCursor = buf.last
+		}
+		haveRange = true
+	}
+	if haveRange {
+		s.pushKuma(firstCursor, lastCursor, totalRows)
 	}
 	return firstErr
+}
+
+// pushKuma mirrors Python's fire-and-forget Kuma push after each flush:
+// GET {url}?status=up&msg=blocks <first>-<last>&ping=<ms since last flush>.
+// Runs in its own goroutine; never blocks ingestion.
+func (s *Sink) pushKuma(first, last int64, rows int) {
+	u := s.kumaPushURL
+	if u == "" {
+		return
+	}
+	now := time.Now()
+	ping := 0
+	if !s.lastFlushTs.IsZero() {
+		ping = int(now.Sub(s.lastFlushTs).Milliseconds())
+	}
+	s.lastFlushTs = now
+	msg := fmt.Sprintf("blocks %d-%d", first, last)
+	if rows <= 0 {
+		msg = fmt.Sprintf("flush %d rows", rows)
+	}
+	query := "status=up&msg=" + url.QueryEscape(msg) + "&ping=" + strconv.Itoa(ping)
+	sep := "&"
+	if !strings.Contains(u, "?") {
+		sep = "?"
+	}
+	full := u + sep + query
+	if s.logger != nil {
+		s.logger.Info("kuma.push", "url", full, "msg", msg, "ping", ping)
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, full, nil)
+		if err != nil {
+			return
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("kuma.push_failed", "error", err.Error())
+			}
+			return
+		}
+		resp.Body.Close()
+	}()
 }
 
 func (s *Sink) saveCheckpoint(cursor int64) error {

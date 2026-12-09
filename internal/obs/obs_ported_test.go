@@ -103,9 +103,9 @@ func TestObservabilityServiceNameObserved(t *testing.T) {
 	// Service name is wired into the OTel resource; ensure Setup accepts it
 	// without error and shutdown is idempotent.
 	cfg := obs.Config{
-		ServiceName:     "rpcstream-core",
-		TracingEnabled:  false,
-		MetricsEnabled:  false,
+		ServiceName:    "rpcstream-core",
+		TracingEnabled: false,
+		MetricsEnabled: false,
 	}
 	h, shutdown, err := obs.Setup(context.Background(), cfg)
 	if err != nil {

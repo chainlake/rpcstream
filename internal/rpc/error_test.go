@@ -6,15 +6,15 @@ import (
 
 func TestRPCSummarizesUpstreamBlockNotReady(t *testing.T) {
 	err := &ResponseError{
-		Method: "eth_getBlockReceipts",
-		Code:   -32603,
+		Method:  "eth_getBlockReceipts",
+		Code:    -32603,
 		Message: "upstream does not have the requested block yet",
 		Data: map[string]any{
 			"code": "ErrUpstreamsExhausted",
 			"details": map[string]any{
 				"networkId":  "evm:56",
-				"projectId": "main",
-				"upstreams": 31,
+				"projectId":  "main",
+				"upstreams":  31,
 				"durationMs": 2009,
 			},
 			"cause": []any{

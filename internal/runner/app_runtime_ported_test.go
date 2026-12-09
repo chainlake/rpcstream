@@ -36,18 +36,31 @@ func TestRuntimeUsesEOSEvenWithoutCheckpoint(t *testing.T) {
 		},
 		Kafka: config.KafkaConfig{
 			Connection: config.KafkaConnection{BootstrapServers: "localhost:9092"},
-			Common:     struct{ TopicTemplate string `yaml:"topic_template"` }{TopicTemplate: "{namespace}.{kind}_{entity}"},
+			Common: struct {
+				TopicTemplate string `yaml:"topic_template"`
+			}{TopicTemplate: "{namespace}.{kind}_{entity}"},
 			Producer: struct {
-				LingerMs int `yaml:"linger_ms"`; BatchSize int `yaml:"batch_size"`; CompressionType string `yaml:"compression_type"`
+				LingerMs        int    `yaml:"linger_ms"`
+				BatchSize       int    `yaml:"batch_size"`
+				CompressionType string `yaml:"compression_type"`
 			}{LingerMs: 50, BatchSize: 65536, CompressionType: "lz4"},
 			Streaming: struct {
-				BatchSize int `yaml:"batch_size"`; FlushIntervalMs int `yaml:"flush_interval_ms"`; QueueMaxSize int `yaml:"queue_maxsize"`; EnqueueTimeoutMs int `yaml:"enqueue_timeout_ms"`; NSinkWorkers int `yaml:"n_sink_workers"`
+				BatchSize        int `yaml:"batch_size"`
+				FlushIntervalMs  int `yaml:"flush_interval_ms"`
+				QueueMaxSize     int `yaml:"queue_maxsize"`
+				EnqueueTimeoutMs int `yaml:"enqueue_timeout_ms"`
+				NSinkWorkers     int `yaml:"n_sink_workers"`
 			}{BatchSize: 1, FlushIntervalMs: 1, QueueMaxSize: 1},
 			SchemaRegistry: struct {
-				Enabled bool `yaml:"enabled"`; Type string `yaml:"type"`; URL string `yaml:"url"`
+				Enabled bool   `yaml:"enabled"`
+				Type    string `yaml:"type"`
+				URL     string `yaml:"url"`
 			}{Enabled: false, Type: "avro", URL: "http://localhost:30081"},
 			EOS: struct {
-				Enabled bool `yaml:"enabled"`; TransactionalIDTemplate string `yaml:"transactional_id_template"`; InitTimeoutSec float64 `yaml:"init_timeout_sec"`; TransactionTimeoutMs int `yaml:"transaction_timeout_ms"`
+				Enabled                 bool    `yaml:"enabled"`
+				TransactionalIDTemplate string  `yaml:"transactional_id_template"`
+				InitTimeoutSec          float64 `yaml:"init_timeout_sec"`
+				TransactionTimeoutMs    int     `yaml:"transaction_timeout_ms"`
 			}{Enabled: true, TransactionalIDTemplate: "{pipeline}.{chain_uid}.{entities}.{hostname}.{pid}", TransactionTimeoutMs: 60000},
 		},
 		Engine:  config.EngineConfig{Concurrency: 1},
@@ -144,7 +157,10 @@ func TestBuildKafkaConfigWithoutEOSOmitsTransactionalFields(t *testing.T) {
 		Kafka: config.KafkaConfig{
 			Connection: config.KafkaConnection{BootstrapServers: "localhost:9092"},
 			EOS: struct {
-				Enabled bool `yaml:"enabled"`; TransactionalIDTemplate string `yaml:"transactional_id_template"`; InitTimeoutSec float64 `yaml:"init_timeout_sec"`; TransactionTimeoutMs int `yaml:"transaction_timeout_ms"`
+				Enabled                 bool    `yaml:"enabled"`
+				TransactionalIDTemplate string  `yaml:"transactional_id_template"`
+				InitTimeoutSec          float64 `yaml:"init_timeout_sec"`
+				TransactionTimeoutMs    int     `yaml:"transaction_timeout_ms"`
 			}{Enabled: false},
 		},
 	}
@@ -163,10 +179,12 @@ func TestWatermarkManagerCreatedEvenWithoutInitialCursor(t *testing.T) {
 		Pipeline: config.PipelineModel{Mode: strPtr("realtime"), From: "chainhead"},
 		Chain:    config.ChainConfig{Name: "bsc", Network: "mainnet", Type: "evm", UID: "evm:56"},
 		Entities: []string{"block"},
-		Erpc: config.ErpcConfig{ProjectID: "main", BaseURL: "http://localhost:4000"},
+		Erpc:     config.ErpcConfig{ProjectID: "main", BaseURL: "http://localhost:4000"},
 		Kafka: config.KafkaConfig{
 			Connection: config.KafkaConnection{BootstrapServers: "localhost:9092"},
-			Common: struct{ TopicTemplate string `yaml:"topic_template"` }{TopicTemplate: "{namespace}.{kind}_{entity}"},
+			Common: struct {
+				TopicTemplate string `yaml:"topic_template"`
+			}{TopicTemplate: "{namespace}.{kind}_{entity}"},
 		},
 		Engine: config.EngineConfig{Concurrency: 1},
 	}
