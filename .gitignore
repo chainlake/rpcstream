@@ -19,10 +19,7 @@ logs/
 .envrc
 
 # Build
-dist/
-!internal/webui/dist/
 tmp/
-node_modules/
 
 # IDE
 .vscode/

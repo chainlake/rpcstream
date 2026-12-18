@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/chainlake/rpcstream/internal/dashboard"
-	"github.com/chainlake/rpcstream/internal/webui"
 )
 
 // Server exposes /healthz and /readyz (mirrors rpcstream/utils/health.py serve_health).
@@ -33,8 +32,6 @@ type Server struct {
 
 	publicMu sync.RWMutex
 	publicFn PublicFunc
-
-	web http.Handler
 
 	srv *http.Server
 }
@@ -73,7 +70,7 @@ func NewWithProviders(port int, wm WatermarkFunc, status StatusFunc, public Publ
 	now := time.Now()
 	s := &Server{
 		addr: addrOf(port), startTs: now, lastAdvanceTs: now, staleSec: 300,
-		statusFn: status, publicFn: public, web: webui.Handler(),
+		statusFn: status, publicFn: public,
 	}
 	if v := os.Getenv("HEALTH_STALE_SEC"); v != "" {
 		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 {
@@ -104,7 +101,7 @@ func NewWithProviders(port int, wm WatermarkFunc, status StatusFunc, public Publ
 	})
 	mux.HandleFunc("/api/v1/status", s.handleStatus)
 	mux.HandleFunc("/api/public/v1/overview", s.handlePublicOverview)
-	mux.HandleFunc("/", s.handleFallback)
+	mux.HandleFunc("/", s.handleNotFound)
 	s.srv = &http.Server{Addr: s.addr, Handler: mux}
 	return s
 }
@@ -179,20 +176,6 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, st)
-}
-
-func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
-	p := r.URL.Path
-	if p == "/api" || strings.HasPrefix(p, "/api/") ||
-		strings.HasPrefix(p, "/health") || strings.HasPrefix(p, "/readyz") {
-		s.handleNotFound(w, r)
-		return
-	}
-	if s.web == nil {
-		s.handleNotFound(w, r)
-		return
-	}
-	s.web.ServeHTTP(w, r)
 }
 
 func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {

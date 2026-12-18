@@ -55,7 +55,7 @@ S3_ACCESS_KEY=minioadmin S3_SECRET_KEY=minioadmin \
 
 # ...or straight into Databricks (needs a volume + PAT, see below):
 SINK_TYPE=databricks DATABRICKS_HOST=https://<ws>.cloud.databricks.com \
-  DATABRICKS_TOKEN=dapi... ERPC_BASE_URL=http://clv001:30041 \
+  DATABRICKS_TOKEN=dapi... \
   docker compose up -d --build
 
 docker compose logs -f rpcstream   # engine.processed rows, *_sink.flushed files
@@ -67,7 +67,7 @@ eRPC upstreams are rendered at container start from the public endpoint catalog 
 
 Pushing to `main` triggers GitHub Actions: it builds the Go image and pushes `:<sha>` plus `:latest` to Alibaba Cloud ACR (`.github/workflows/`). Local `docker compose up --build` is only needed for dev validation.
 
-On a VPS (e.g. clv001), run prebuilt images instead of building:
+On a VPS, run prebuilt images instead of building:
 
 ```bash
 docker login <acr-registry>   # one time; see repo Settings -> Secrets for creds
@@ -234,6 +234,7 @@ sink:
     interval_seconds: 300
     target_file_size_mb: 128
     max_file_size_mb: 512
+    max_buffer_bytes_mb: 32
     flush_on_shutdown: true
 ```
 
@@ -356,72 +357,49 @@ rpcstream/                          # Go streaming engine (single static binary)
 └── go.mod / go.sum
 ```
 
-## Web Console
+## API-Only Runtime & Monitoring
 
-A read-only React Web Console lives in [`web/`](web/README.md). It consumes the internal
-`GET /api/v1/status` API and provides a dark engineering dashboard for runtime lifecycle,
-progress, throughput, Parquet micro-batch buffering/flushing, per-entity buffers, RPC scheduler
-state and sanitized pipeline configuration.
-
-### Development
-
-```bash
-# Go backend (HEALTH_PORT defaults to 8080; status API is served by the health server)
-HEALTH_PORT=8080 go run ./cmd/rpcstream --config pipeline.yaml run
-
-# Vite frontend (proxies /api, /healthz and /readyz to http://localhost:8080)
-cd web
-npm ci
-npm run dev
-```
-
-The Go build works without a frontend build by embedding a small placeholder
-`internal/webui/dist/index.html`. Run `cd web && npm ci && npm run build` for real local assets
-or build the production Docker image, which builds the frontend from source.
-
-### Production packaging (single container)
-
-The production image is built by the multi-stage `Dockerfile` (and the same file at
-`deploy/docker/Dockerfile`):
-
-1. Node.js stage: `npm ci` + `npm run build` from `web/`.
-2. Go stage: compiles the React production build into `internal/webui` and embeds it in the static
-   binary with `go:embed`.
-3. Distroless runtime stage: only the `rpcstream` executable, `pipeline.yaml` and chain profiles.
-   No Node.js, npm, Go compiler, `node_modules`, Nginx or separate frontend container is present at
-   runtime.
-
-```bash
-docker build -t rpcstream:latest .
-# or with the local compose stack (erpc + SeaweedFS + rpcstream):
-S3_ACCESS_KEY=minioadmin S3_SECRET_KEY=minioadmin \
-  docker compose --profile s3 up -d --build
-```
-
-The existing HTTP listener on `HEALTH_PORT` (default `8080`, `EXPOSE 8080`) serves:
+RPCStream is an API-only Go ingestion service. There is no custom Web Console and no frontend
+build toolchain in the repository or production image. Monitoring and health are exposed through
+the existing HTTP listener on `HEALTH_PORT` (default `8080`, `EXPOSE 8080`):
 
 | Route | Purpose |
 | --- | --- |
-| `/` | Embedded React Web Console (SPA fallback for client-side navigation paths) |
-| `/assets/*` | Embedded hashed Vite assets (immutable cache) |
-| `/favicon.svg` | Embedded favicon when present |
-| `/api/v1/status` | Internal Runtime Status API (`Cache-Control: no-store`) |
-| `/api/public/v1/overview` | Public Metrics API (`public, max-age=3, stale-while-revalidate=5`) |
-| `/healthz`, `/health`, `/readyz` | Existing health/readiness endpoints |
+| `/healthz`, `/health` | Watermark/stall-aware health check (HTTP 200 or 503 when stalled; JSON) |
+| `/readyz` | HTTP readiness flag (`{"status":"ready"}` or 503 `{"status":"starting"}`) |
+| `/api/v1/status` | Internal read-only runtime status API (`Cache-Control: no-store`) |
+| `/api/public/v1/overview` | Allowlisted public metrics (`Cache-Control: public, max-age=3, stale-while-revalidate=5`) |
 
-Unknown `/api/*` and `/health*` routes return JSON errors, not SPA HTML. Missing static assets
-return 404. No additional port, process or listener is introduced.
+Unknown routes, including `/` and asset paths, return the existing JSON 404 error envelope; they
+never serve HTML. No frontend assets, Node.js, npm or additional listener are packaged.
 
-### Security note
+### Production packaging (single container)
 
-Embedding the frontend does **not** add authentication. `/api/v1/status` is an internal operator
-endpoint and must be protected at the firewall, reverse proxy or tunnel boundary; only the
-allowlisted `/api/public/v1/overview` contract is intended for public consumption. The HTTP
-listener keeps its existing all-interface binding (`HEALTH_PORT`); production deployment must
-restrict access appropriately. Cloudflare Worker integration remains a separate future phase.
+The production image is built by the multi-stage `Dockerfile` (also copied at
+`deploy/docker/Dockerfile`): a Go build stage compiles the static binary, then the distroless
+runtime stage contains only `/app/rpcstream`, `pipeline.yaml` and chain profiles. No Node.js,
+npm, Go compiler, `node_modules`, Nginx or separate frontend container is present at runtime.
 
-See [web/README.md](web/README.md), [docs/status_api.md](docs/status_api.md),
-[docs/public_api.md](docs/public_api.md) and [docs/docker.md](docs/docker.md) for details.
+```bash
+docker build -t rpcstream:latest .
+# Local compose stack (eRPC + SeaweedFS S3 + RPCStream):
+docker compose --profile s3 up -d --build rpcstream
+```
+
+The Compose stack uses service DNS for local dependencies (`erpc:4000`, `seaweed:8333`) and
+publishes `HEALTH_PORT` on the host for local API checks. Uptime Kuma is an optional independent
+profile:
+
+```bash
+docker compose --profile monitoring up -d uptime-kuma
+# UI (localhost only): http://localhost:3001
+```
+
+See [docs/monitoring/uptime-kuma.md](docs/monitoring/uptime-kuma.md) for verified monitor
+configurations, JSONata expressions, heartbeat setup, failure/recovery tests and limitations.
+The internal `/api/v1/status` endpoint must stay restricted to trusted operators; use the
+allowlisted `/api/public/v1/overview` for external monitoring. See [docs/status_api.md](docs/status_api.md),
+[docs/public_api.md](docs/public_api.md) and [docs/docker.md](docs/docker.md) for API details.
 
 ## Useful Docs
 
@@ -431,6 +409,7 @@ See [web/README.md](web/README.md), [docs/status_api.md](docs/status_api.md),
 - [docs/dlq.md](docs/dlq.md)
 - [docs/async_rpc_scheduler.md](docs/async_rpc_scheduler.md)
 - [docs/observability.md](docs/observability.md)
+- [docs/monitoring/uptime-kuma.md](docs/monitoring/uptime-kuma.md)
 
 ## Current Focus
 

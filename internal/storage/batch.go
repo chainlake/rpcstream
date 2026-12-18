@@ -1,14 +1,18 @@
 package storage
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"sort"
 	"time"
+
+	"github.com/parquet-go/parquet-go"
 )
 
 type encodedChunk struct {
-	rows  []map[string]any
+	rows  int
 	first int64
 	last  int64
 	body  []byte
@@ -16,6 +20,11 @@ type encodedChunk struct {
 
 type dateGroup struct {
 	rows      []map[string]any
+	eventTime time.Time
+}
+
+type compactDateGroup struct {
+	indices   []int
 	eventTime time.Time
 }
 
@@ -149,8 +158,9 @@ func encodeRange(entity string, rows []map[string]any, maxBytes int64) ([]encode
 	}
 	if maxBytes <= 0 || int64(len(body)) <= maxBytes || len(rows) <= 1 {
 		first, last := rangeOfRows(rows)
-		return []encodedChunk{{rows: rows, first: first, last: last, body: body}}, nil
+		return []encodedChunk{{rows: len(rows), first: first, last: last, body: body}}, nil
 	}
+	body = nil
 	mid := len(rows) / 2
 	left, err := encodeRange(entity, rows[:mid], maxBytes)
 	if err != nil {
@@ -161,6 +171,159 @@ func encodeRange(entity string, rows []map[string]any, maxBytes int64) ([]encode
 		return nil, err
 	}
 	return append(left, right...), nil
+}
+
+// groupCompactByEventDate is the compact-buffer equivalent of
+// groupByEventDate: rows are sorted stably by cursor, grouped by the Hive
+// event_date derived from block_timestamp (fallback: buffer start time), and
+// returned in ascending date order. It returns index slices into the compact
+// buffer instead of copying row maps.
+func groupCompactByEventDate(buf *entityBuffer, fallback time.Time) []compactDateGroup {
+	n := buf.count()
+	if n == 0 {
+		return nil
+	}
+	if fallback.IsZero() {
+		fallback = time.Now()
+	}
+	indices := make([]int, n)
+	for i := range indices {
+		indices[i] = i
+	}
+	sort.SliceStable(indices, func(i, j int) bool {
+		return buf.cursors[indices[i]] < buf.cursors[indices[j]]
+	})
+	byDate := map[string]*compactDateGroup{}
+	var order []string
+	for _, idx := range indices {
+		et := fallback
+		if sec := buf.times[idx]; sec > 0 {
+			et = time.Unix(sec, 0).UTC()
+		}
+		date := et.UTC().Format("2006-01-02")
+		g := byDate[date]
+		if g == nil {
+			g = &compactDateGroup{eventTime: et}
+			byDate[date] = g
+			order = append(order, date)
+		}
+		g.indices = append(g.indices, idx)
+	}
+	sort.Strings(order)
+	out := make([]compactDateGroup, 0, len(order))
+	for _, d := range order {
+		out = append(out, *byDate[d])
+	}
+	return out
+}
+
+func encodeCompactChunks(layout *parquetLayout, buf *entityBuffer, indices []int, targetBytes, maxBytes int64) ([]encodedChunk, error) {
+	if len(indices) == 0 {
+		return nil, nil
+	}
+	if maxBytes <= 0 || len(indices) == 1 {
+		return encodeCompactRange(layout, buf, indices, maxBytes)
+	}
+	if targetBytes <= 0 {
+		targetBytes = maxBytes
+	}
+	if targetBytes > maxBytes {
+		targetBytes = maxBytes
+	}
+	target := targetBytes * 3 / 4
+	if target < 1 {
+		target = 1
+	}
+	var groups [][]int
+	start := 0
+	var est int64
+	for i, idx := range indices {
+		e := buf.sizes[idx]
+		if i > start && est+e > target {
+			groups = append(groups, indices[start:i])
+			start = i
+			est = 0
+		}
+		est += e
+	}
+	if start < len(indices) {
+		groups = append(groups, indices[start:])
+	}
+	var out []encodedChunk
+	for _, g := range groups {
+		chunks, err := encodeCompactRange(layout, buf, g, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, chunks...)
+	}
+	return out, nil
+}
+
+func encodeCompactRange(layout *parquetLayout, buf *entityBuffer, indices []int, maxBytes int64) ([]encodedChunk, error) {
+	if len(indices) == 0 {
+		return nil, nil
+	}
+	body, err := encodeCompactRows(layout, buf, indices)
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes <= 0 || int64(len(body)) <= maxBytes || len(indices) <= 1 {
+		first, last := rangeOfCompactRows(buf, indices)
+		return []encodedChunk{{rows: len(indices), first: first, last: last, body: body}}, nil
+	}
+	body = nil
+	mid := len(indices) / 2
+	left, err := encodeCompactRange(layout, buf, indices[:mid], maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	right, err := encodeCompactRange(layout, buf, indices[mid:], maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	return append(left, right...), nil
+}
+
+func encodeCompactRows(layout *parquetLayout, buf *entityBuffer, indices []int) ([]byte, error) {
+	entity := layout.entity
+	width := len(layout.fields)
+	var out bytes.Buffer
+	w := parquet.NewWriter(&out, layout.schema, parquet.Compression(&parquet.Snappy))
+	scratch := make([]parquet.Value, 0, width)
+	rowBuf := make([]parquet.Row, 1)
+	defer clear(scratch)
+	for _, idx := range indices {
+		start := idx * width
+		values := buf.vals[start : start+width]
+		scratch = appendCompactRowValues(scratch[:0], layout, values)
+		rowBuf[0] = scratch
+		if _, err := w.WriteRows(rowBuf); err != nil {
+			return nil, fmt.Errorf("parquet write %s: %w", entity, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		return nil, fmt.Errorf("parquet close %s: %w", entity, err)
+	}
+	return out.Bytes(), nil
+}
+
+func rangeOfCompactRows(buf *entityBuffer, indices []int) (int64, int64) {
+	if len(indices) == 0 {
+		return 0, 0
+	}
+	first := buf.cursors[indices[0]]
+	last := first
+	for _, idx := range indices[1:] {
+		c := buf.cursors[idx]
+		if c < first {
+			first = c
+		}
+		if c > last {
+			last = c
+		}
+	}
+	return first, last
 }
 
 func rangeOfRows(rows []map[string]any) (int64, int64) {

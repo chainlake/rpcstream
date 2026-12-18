@@ -118,3 +118,67 @@ s3:
 		t.Fatalf("new defaults not applied: %+v", f)
 	}
 }
+
+func TestMaxBufferBytesMBConfigAndPrecedence(t *testing.T) {
+	cfg := loadYAML(t, baseYAML+`
+sink: parquet_s3
+flush:
+  max_buffer_bytes_mb: 16
+s3:
+  endpoint: http://localhost:9000
+  bucket: lakehouse
+  flush:
+    max_buffer_bytes_mb: 24
+`)
+	f := cfg.EffectiveFlush("parquet_s3")
+	if f.MaxBufferBytesMB != 24 {
+		t.Fatalf("max_buffer_bytes_mb sink override lost: %+v", f)
+	}
+}
+
+func TestMaxBufferBytesMBDefault(t *testing.T) {
+	cfg := loadYAML(t, baseYAML+`
+sink: parquet_s3
+s3:
+  endpoint: http://localhost:9000
+  bucket: lakehouse
+`)
+	f := cfg.EffectiveFlush("parquet_s3")
+	if f.MaxBufferBytesMB != 32 {
+		t.Fatalf("max_buffer_bytes_mb default = %v, want 32", f.MaxBufferBytesMB)
+	}
+}
+
+func TestNegativeMaxBufferBytesMBRejected(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "pipeline.yaml")
+	body := baseYAML + `
+sink: parquet_s3
+s3:
+  endpoint: http://localhost:9000
+  bucket: lakehouse
+  flush:
+    max_buffer_bytes_mb: -1
+`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CHAIN_PROFILES_PATH", "profiles/chain_profiles.yaml")
+	if _, err := config.LoadPipelineConfig(p); err == nil {
+		t.Fatal("expected negative max_buffer_bytes_mb to fail validation")
+	}
+}
+
+func TestInlineSinkMaxBufferBytesMB(t *testing.T) {
+	cfg := loadYAML(t, baseYAML+`
+sink:
+  type: parquet_s3
+  flush:
+    max_buffer_bytes_mb: 20
+s3:
+  endpoint: http://localhost:9000
+  bucket: lakehouse
+`)
+	if got := cfg.EffectiveFlush("parquet_s3").MaxBufferBytesMB; got != 20 {
+		t.Fatalf("inline max_buffer_bytes_mb = %v, want 20", got)
+	}
+}

@@ -3,14 +3,16 @@
 From the repository root:
 
 ```bash
-# Production image (multi-stage: React build -> Go embed build -> distroless runtime)
+# Production image (Go build -> distroless runtime; API-only service)
 docker build -t rpcstream:latest .
 # Same Dockerfile also lives at the deployment path:
 docker build -f deploy/docker/Dockerfile -t rpcstream:latest .
 
-# Local compose stack (erpc + SeaweedFS S3 + rpcstream)
-S3_ACCESS_KEY=minioadmin S3_SECRET_KEY=minioadmin \
-  docker compose --profile s3 up -d --build
+# Local compose stack (eRPC + SeaweedFS S3 + RPCStream)
+docker compose --profile s3 up -d --build rpcstream
+
+# Optional Uptime Kuma monitoring (UI bound to 127.0.0.1:3001)
+docker compose --profile monitoring up -d uptime-kuma
 ```
 
 ## Build shape
@@ -19,38 +21,39 @@ Multi-stage `Dockerfile`:
 
 | Stage | Base | Purpose |
 | --- | --- | --- |
-| Frontend | `node:24-bookworm-slim` | `npm ci` from `web/package-lock.json` + `npm run build` |
-| Go build | `golang:1.26-bookworm` | copies fresh `web/dist` into `internal/webui/dist` and builds static binary with embedded React assets |
+| Go build | `golang:1.26-bookworm` | builds static binary from `./cmd/rpcstream` |
 | Runtime | `gcr.io/distroless/static-debian12:nonroot` | only `/app/rpcstream`, `pipeline.yaml` and `chain_profiles.yaml` |
 
-The runtime image contains no Node.js, npm, Go compiler, `node_modules`, Nginx or frontend
-source/build directories. Go embedding is compiled into `/app/rpcstream`; serving is performed by
-the existing HTTP listener on `HEALTH_PORT`.
+There is no Node.js/npm/frontend stage. The runtime image contains no `web/`, `node_modules/`,
+compiler, Nginx or custom Web Console assets.
 
 ## Runtime routes
 
-The single listener serves:
+The single listener serves JSON APIs only:
 
-- `/` and client-side navigation paths: embedded React Web Console (`index.html`, `Cache-Control: no-cache`)
-- `/assets/*`: embedded hashed Vite assets (`Cache-Control: public, max-age=31536000, immutable`)
-- `/favicon.svg`: embedded favicon when present
+- `/healthz`, `/health`: existing health/stall endpoints
+- `/readyz`: existing readiness endpoint
 - `/api/v1/status`: internal Runtime Status API (`Cache-Control: no-store`)
 - `/api/public/v1/overview`: public allowlisted metrics (`Cache-Control: public, max-age=3, stale-while-revalidate=5`)
-- `/healthz`, `/health`, `/readyz`: existing health/readiness endpoints
 
-Unknown `/api/*` and `/health*` routes return the existing JSON error envelope and are never
-served as SPA HTML. Missing `.js`/`.css`/other static assets return 404.
+Unknown routes (including `/`, `/dashboard`, `/assets/*`) return the JSON 404 error envelope and
+never serve HTML.
+
+## Compose networking
+
+`rpcstream` joins the Compose default network so it reaches `erpc:4000` and `seaweed:8333` by
+service name, and the optional `uptime-kuma` service reaches it at `rpcstream:8080`. Host port
+8080 is published for local API checks. Uptime Kuma is under the independent `monitoring` profile
+and binds only `127.0.0.1:3001:3001`; it has no Docker socket access and is not required by
+`rpcstream`.
 
 ## Development without Docker
 
 ```bash
 HEALTH_PORT=8080 go run ./cmd/rpcstream --config pipeline.yaml run
-cd web && npm ci && npm run dev
 ```
 
-Vite proxies `/api`, `/healthz`, `/readyz` to `http://localhost:8080`. Normal `go build` /
-`go test` works without a frontend build because a tracked placeholder exists at
-`internal/webui/dist/index.html`; the Docker build always replaces it with fresh frontend output.
+`go build` / `go test` has no frontend or Node.js dependency.
 
 ## Existing runtime properties
 
@@ -62,7 +65,8 @@ Vite proxies `/api`, `/healthz`, `/readyz` to `http://localhost:8080`. Normal `g
 
 ## Security note
 
-Frontend embedding is not authentication. `/api/v1/status` is intended for trusted operators and
-must be restricted at the network/proxy/tunnel boundary in production. `/api/public/v1/overview`
-is the limited public contract. The listener keeps existing all-interface binding by default;
-Cloudflare Worker integration and VPS access protection are separate future work.
+This service does not provide authentication. `/api/v1/status` is intended for trusted operators
+and must be restricted at the network/proxy/tunnel boundary in production. `/api/public/v1/overview`
+is the limited public contract. Keep the Kuma UI bound to localhost (or behind an authenticated
+tunnel/reverse proxy); never expose the Docker socket or commit Push Monitor tokens. See
+[docs/monitoring/uptime-kuma.md](monitoring/uptime-kuma.md).

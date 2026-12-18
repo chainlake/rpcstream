@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/parquet-go/parquet-go"
@@ -52,106 +53,159 @@ func schemaFor(entity string) (*parquet.Schema, []kafka.Field, error) {
 	return parquet.NewSchema("rpcstream_"+entity, group), e.Fields, nil
 }
 
-// EncodeRows encodes rows to Parquet + Snappy bytes. Missing/extra keys are
-// tolerated (null / dropped) — same posture as the Avro coercion in
-// internal/kafka.
-func EncodeRows(entity string, rows []map[string]any) ([]byte, error) {
+// parquetField is one schema column in ascending column-index order.
+type parquetField struct {
+	Name     string
+	Scalar   string
+	Repeated bool
+	Column   int
+}
+
+// parquetLayout caches the Parquet schema and column-ordered field metadata
+// for one entity so encoding does not rebuild the schema or re-sort values on
+// every row.
+type parquetLayout struct {
+	entity string
+	schema *parquet.Schema
+	fields []parquetField
+}
+
+var parquetLayoutCache sync.Map // map[string]*parquetLayout
+
+func parquetLayoutFor(entity string) (*parquetLayout, error) {
+	if v, ok := parquetLayoutCache.Load(entity); ok {
+		return v.(*parquetLayout), nil
+	}
 	schema, fields, err := schemaFor(entity)
 	if err != nil {
 		return nil, err
 	}
-	buf := new(bytes.Buffer)
-	w := parquet.NewWriter(buf, schema, parquet.Compression(&parquet.Snappy))
-	prows := make([]parquet.Row, 0, len(rows))
-	for _, row := range rows {
-		prows = append(prows, toParquetRow(schema, fields, row))
-	}
-	if _, err := w.WriteRows(prows); err != nil {
-		return nil, fmt.Errorf("parquet write %s: %w", entity, err)
-	}
-	if err := w.Close(); err != nil {
-		return nil, fmt.Errorf("parquet close %s: %w", entity, err)
-	}
-	return buf.Bytes(), nil
-}
-
-func toParquetRow(schema *parquet.Schema, fields []kafka.Field, row map[string]any) parquet.Row {
-	out := make(parquet.Row, 0, len(fields))
+	lf := make([]parquetField, 0, len(fields))
 	for _, f := range fields {
 		leaf, ok := schema.Lookup(f.Name)
 		if !ok {
 			continue
 		}
-		i := leaf.ColumnIndex
-		v, ok := row[f.Name]
-		if !ok || v == nil {
-			out = append(out, parquet.NullValue().Level(0, 0, i))
-			continue
-		}
-		if f.Repeated {
-			items := strItems(v)
-			if len(items) == 0 {
-				out = append(out, parquet.NullValue().Level(0, 0, i))
-				continue
-			}
-			for j, item := range items {
-				rep := 0
-				if j > 0 {
-					rep = 1
-				}
-				out = append(out, parquet.ValueOf(item).Level(rep, 1, i))
-			}
-			continue
-		}
-		switch f.Scalar {
-		case "int64":
-			if n, ok := toInt64(v); ok {
-				out = append(out, parquet.ValueOf(n).Level(0, 1, i))
-			} else {
-				out = append(out, parquet.NullValue().Level(0, 0, i))
-			}
-		case "bool":
-			if b, ok := v.(bool); ok {
-				out = append(out, parquet.ValueOf(b).Level(0, 1, i))
-			} else {
-				out = append(out, parquet.NullValue().Level(0, 0, i))
-			}
-		default:
-			out = append(out, parquet.ValueOf(toString(v)).Level(0, 1, i))
-		}
+		lf = append(lf, parquetField{
+			Name: f.Name, Scalar: f.Scalar, Repeated: f.Repeated,
+			Column: int(leaf.ColumnIndex),
+		})
 	}
-	// Values within a Row must be ascending by column index for the writer's
-	// per-column demux (stable: repeated values of one column keep order).
-	sort.SliceStable(out, func(a, b int) bool { return out[a].Column() < out[b].Column() })
-	return out
+	sort.SliceStable(lf, func(i, j int) bool { return lf[i].Column < lf[j].Column })
+	layout := &parquetLayout{entity: entity, schema: schema, fields: lf}
+	actual, _ := parquetLayoutCache.LoadOrStore(entity, layout)
+	return actual.(*parquetLayout), nil
 }
 
-func strItems(v any) []any {
+// EncodeRows encodes rows to Parquet + Snappy bytes. Missing/extra keys are
+// tolerated (null / dropped) — same posture as the Avro coercion in
+// internal/kafka. Rows are written incrementally through a reused scratch row
+// so a full batch is never materialized as parquet.Row values at once.
+func EncodeRows(entity string, rows []map[string]any) ([]byte, error) {
+	layout, err := parquetLayoutFor(entity)
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	w := parquet.NewWriter(&out, layout.schema, parquet.Compression(&parquet.Snappy))
+	scratch := make([]parquet.Value, 0, len(layout.fields))
+	rowBuf := make([]parquet.Row, 1)
+	defer clear(scratch)
+	for _, row := range rows {
+		scratch = appendMapRowValues(scratch[:0], layout, row)
+		rowBuf[0] = scratch
+		if _, err := w.WriteRows(rowBuf); err != nil {
+			return nil, fmt.Errorf("parquet write %s: %w", entity, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		return nil, fmt.Errorf("parquet close %s: %w", entity, err)
+	}
+	return out.Bytes(), nil
+}
+
+func appendMapRowValues(dst []parquet.Value, layout *parquetLayout, row map[string]any) []parquet.Value {
+	for _, f := range layout.fields {
+		v := row[f.Name]
+		if v == nil {
+			dst = append(dst, parquet.NullValue().Level(0, 0, f.Column))
+			continue
+		}
+		dst = appendFieldValues(dst, f, v)
+	}
+	return dst
+}
+
+func appendCompactRowValues(dst []parquet.Value, layout *parquetLayout, values []any) []parquet.Value {
+	for i, f := range layout.fields {
+		v := values[i]
+		if v == nil {
+			dst = append(dst, parquet.NullValue().Level(0, 0, f.Column))
+			continue
+		}
+		dst = appendFieldValues(dst, f, v)
+	}
+	return dst
+}
+
+func appendFieldValues(dst []parquet.Value, f parquetField, v any) []parquet.Value {
+	if f.Repeated {
+		return appendRepeatedValues(dst, f, v)
+	}
+	switch f.Scalar {
+	case "int64":
+		if n, ok := toInt64(v); ok {
+			return append(dst, parquet.ValueOf(n).Level(0, 1, f.Column))
+		}
+		return append(dst, parquet.NullValue().Level(0, 0, f.Column))
+	case "bool":
+		if b, ok := v.(bool); ok {
+			return append(dst, parquet.ValueOf(b).Level(0, 1, f.Column))
+		}
+		return append(dst, parquet.NullValue().Level(0, 0, f.Column))
+	default:
+		return append(dst, parquet.ValueOf(toString(v)).Level(0, 1, f.Column))
+	}
+}
+
+// appendRepeatedValues preserves the legacy strItems coercion: []any items
+// become strings (nil items skipped), []string stays strings, []int becomes
+// int64, anything else is treated as an empty (null) repeated field.
+func appendRepeatedValues(dst []parquet.Value, f parquetField, v any) []parquet.Value {
+	start := len(dst)
 	switch arr := v.(type) {
 	case []any:
-		out := make([]any, 0, len(arr))
 		for _, item := range arr {
 			if item == nil {
 				continue
 			}
-			out = append(out, toString(item))
+			rep := 0
+			if len(dst) > start {
+				rep = 1
+			}
+			dst = append(dst, parquet.ValueOf(toString(item)).Level(rep, 1, f.Column))
 		}
-		return out
 	case []string:
-		out := make([]any, 0, len(arr))
-		for _, s := range arr {
-			out = append(out, s)
+		for i, item := range arr {
+			rep := 0
+			if i > 0 {
+				rep = 1
+			}
+			dst = append(dst, parquet.ValueOf(item).Level(rep, 1, f.Column))
 		}
-		return out
 	case []int:
-		out := make([]any, 0, len(arr))
-		for _, n := range arr {
-			out = append(out, int64(n))
+		for i, item := range arr {
+			rep := 0
+			if i > 0 {
+				rep = 1
+			}
+			dst = append(dst, parquet.ValueOf(int64(item)).Level(rep, 1, f.Column))
 		}
-		return out
-	default:
-		return nil
 	}
+	if len(dst) == start {
+		dst = append(dst, parquet.NullValue().Level(0, 0, f.Column))
+	}
+	return dst
 }
 
 func toInt64(v any) (int64, bool) {

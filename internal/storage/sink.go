@@ -465,13 +465,7 @@ func (f *pendingFuture) Wait(ctx context.Context) error {
 	}
 }
 
-type entityBuffer struct {
-	rows  []map[string]any
-	first int64 // min cursor in buffer (filenames must be monotonic for idempotent reruns)
-	last  int64 // max cursor in buffer
-	bytes int64
-	since time.Time
-}
+// entityBuffer is defined in buffer.go (compact column-aligned row storage).
 
 // CursorRange is an inclusive cursor range attached to the last flushed batch.
 type CursorRange struct {
@@ -506,6 +500,7 @@ type FlushPolicySnapshot struct {
 	MaxRows             int    `json:"max_rows,omitempty"`
 	MaxBlocks           int64  `json:"max_blocks,omitempty"`
 	MaxBufferRecords    int    `json:"max_buffer_records,omitempty"`
+	MaxBufferBytes      int64  `json:"max_buffer_bytes,omitempty"`
 }
 
 // FlushActivitySnapshot exposes counters updated only at the durable micro-batch
@@ -579,10 +574,15 @@ type Sink struct {
 	targetFileBytes  int64 // preferred Parquet file size / flush trigger
 	maxFileBytes     int64 // hard max per-file size cap
 	maxBufferRecords int
+	maxBufferBytes   int64
 	bufferedBytes    int64
-	flushOnShutdown  bool
-	journalPath      string
-	watermark        func() *int64
+	// inflightBytes counts estimated rows/encoded objects retained by the
+	// serialized flush/pending batch so the memory budget covers both active
+	// and flushing batches.
+	inflightBytes   int64
+	flushOnShutdown bool
+	journalPath     string
+	watermark       func() *int64
 	// flushMu serializes timer/size/shutdown flushes so two goroutines never
 	// submit the same buffer twice.
 	flushMu        sync.Mutex
@@ -594,13 +594,18 @@ type Sink struct {
 	checkpointSaveHook func(cursor int64) error
 	// maxBufferConfigured records whether max_buffer_records was explicitly
 	// configured (for the policy snapshot; the safety bound always applies).
-	maxBufferConfigured bool
+	maxBufferConfigured      bool
+	maxBufferBytesConfigured bool
 	// statsMu guards the read-only observability state below. It is separate
 	// from mu/flushMu so Snapshot never blocks ingestion or an in-flight flush.
 	statsMu      sync.Mutex
 	flushing     bool
 	retryPending bool
 	flushStats   sinkFlushStats
+
+	retryCh   chan struct{}
+	retryBase time.Duration
+	retryMax  time.Duration
 }
 
 // Logger is the minimal interface for debug logging (mirrors internal/logger).
@@ -632,6 +637,9 @@ type SinkConfig struct {
 	TargetFileBytes  int64
 	MaxFileBytes     int64
 	MaxBufferRecords int
+	// MaxBufferBytes caps total estimated buffered payload bytes across all
+	// entities. Zero uses the 32 MiB default budget.
+	MaxBufferBytes int64
 	// FlushOnShutdown flushes the tail on Close(). Default true; set
 	// FlushOnShutdownSet to explicitly choose false.
 	FlushOnShutdown    bool
@@ -646,6 +654,7 @@ type SinkConfig struct {
 func NewSink(cfg SinkConfig) *Sink {
 	const defaultTargetBytes = int64(128 << 20)
 	const defaultMaxBytes = int64(512 << 20)
+	const defaultMaxBufferBytes = int64(32 << 20)
 	if cfg.TargetFileBytes <= 0 && cfg.MaxFileBytes <= 0 {
 		cfg.TargetFileBytes = defaultTargetBytes
 		cfg.MaxFileBytes = defaultMaxBytes
@@ -674,6 +683,9 @@ func NewSink(cfg SinkConfig) *Sink {
 	if cfg.MaxBufferRecords <= 0 {
 		cfg.MaxBufferRecords = maxTotal
 	}
+	if cfg.MaxBufferBytes <= 0 {
+		cfg.MaxBufferBytes = defaultMaxBufferBytes
+	}
 	if !cfg.FlushOnShutdownSet {
 		cfg.FlushOnShutdown = true
 	}
@@ -689,10 +701,13 @@ func NewSink(cfg SinkConfig) *Sink {
 		checkpointID: cfg.CheckpointID, checkpointKey: cfg.CheckpointKey, dlqTopic: cfg.DLQTopic,
 		logger: cfg.Logger, maxTotalRows: maxTotal, kumaPushURL: strings.TrimSpace(cfg.KumaPushURL),
 		targetFileBytes: cfg.TargetFileBytes, maxFileBytes: cfg.MaxFileBytes,
-		maxBufferRecords: cfg.MaxBufferRecords,
-		flushOnShutdown:  cfg.FlushOnShutdown, journalPath: journalPath,
+		maxBufferRecords: cfg.MaxBufferRecords, maxBufferBytes: cfg.MaxBufferBytes,
+		flushOnShutdown: cfg.FlushOnShutdown, journalPath: journalPath,
 		maxBufferConfigured: maxBufferConfigured,
 		lastCheckpoint:      -1,
+		retryCh:             make(chan struct{}, 1),
+		retryBase:           time.Second,
+		retryMax:            30 * time.Second,
 	}
 	if cfg.Checkpoint != nil {
 		if rec, err := cfg.Checkpoint.Load(cfg.CheckpointID); err == nil && rec != nil {
@@ -720,10 +735,9 @@ func (s *Sink) Start(ctx context.Context) error {
 			if s.logger != nil {
 				s.logger.Warn("storage.journal_recovery_failed", "error", err.Error())
 			}
+			s.notifyRetry()
 		}
-		if s.flushInterval > 0 {
-			go s.flushLoop(ctx)
-		}
+		go s.flushLoop(ctx)
 	})
 	return nil
 }
@@ -766,41 +780,36 @@ func (s *Sink) sendEntity(ctx context.Context, topic string, rows []map[string]a
 			entity = e
 		}
 	}
+	layout, _ := parquetLayoutFor(entity) // unknown entities keep raw fallback
 	f := &pendingFuture{done: make(chan struct{})}
 	s.mu.Lock()
 	buf := s.buffers[entity]
 	if buf == nil {
-		buf = &entityBuffer{since: time.Now()}
+		buf = &entityBuffer{since: time.Now(), layout: layout}
 		s.buffers[entity] = buf
 	}
 	added := 0
 	var addedBytes int64
+	now := time.Now()
 	for _, row := range rows {
 		if row == nil {
 			continue
 		}
 		cursor := cursorOf(row)
-		if len(buf.rows) == 0 {
-			buf.first = cursor
-			buf.last = cursor
-			buf.since = time.Now()
+		size := estimateRowBytes(row)
+		if buf.layout != nil {
+			buf.appendCompactRow(buf.layout, row, cursor, rowEventUnixSec(row), size, now)
 		} else {
-			if cursor < buf.first {
-				buf.first = cursor
-			}
-			if cursor > buf.last {
-				buf.last = cursor
-			}
+			buf.appendRawRow(row, cursor, size, now)
 		}
-		buf.rows = append(buf.rows, row)
-		addedBytes += estimateRowBytes(row)
+		addedBytes += size
 		f.n++
 		added++
 	}
-	buf.bytes += addedBytes
 	s.totalBuffered += added
 	s.bufferedBytes += addedBytes
 	shouldFlush := s.shouldFlushLocked(buf)
+	waitBudget := !shouldFlush && s.maxBufferBytes > 0 && s.bufferedBytes+s.inflightBytes >= s.maxBufferBytes
 	s.mu.Unlock()
 	// Acknowledge enqueue immediately so the engine never blocks on flush
 	// (mirror Python send()). Durability is enforced at the micro-batch
@@ -810,8 +819,46 @@ func (s *Sink) sendEntity(ctx context.Context, topic string, rows []map[string]a
 		if err := s.FlushAll(ctx); err != nil && s.logger != nil {
 			s.logger.Warn("storage.size_flush_failed", "error", err.Error())
 		}
+	} else if waitBudget {
+		// Active buffer + in-flight batch reached the memory budget. Wait for
+		// the in-flight flush to release memory instead of accumulating
+		// unbounded rows while storage is slow.
+		s.waitForBufferBudget(ctx)
 	}
 	return f, nil
+}
+
+func (s *Sink) waitForBufferBudget(ctx context.Context) {
+	backoff := 10 * time.Millisecond
+	for {
+		s.mu.Lock()
+		ok := s.maxBufferBytes <= 0 || s.bufferedBytes+s.inflightBytes < s.maxBufferBytes
+		s.mu.Unlock()
+		if ok {
+			return
+		}
+		s.statsMu.Lock()
+		needsRetry := s.retryPending && !s.flushing
+		s.statsMu.Unlock()
+		if needsRetry {
+			// A failed batch is retained in memory; retry it so the budget can
+			// drain once storage recovers instead of stalling until timeout.
+			_ = s.FlushAll(ctx)
+			backoff *= 2
+			if backoff > time.Second {
+				backoff = time.Second
+			}
+		} else {
+			backoff = 10 * time.Millisecond
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
 }
 
 func (s *Sink) shouldFlushLocked(buf *entityBuffer) bool {
@@ -819,14 +866,19 @@ func (s *Sink) shouldFlushLocked(buf *entityBuffer) bool {
 	if s.targetFileBytes > 0 && s.bufferedBytes >= s.targetFileBytes {
 		return true
 	}
+	// Memory budget trigger: estimated buffered payload bytes across all
+	// entities reached the configured limit.
+	if s.maxBufferBytes > 0 && s.bufferedBytes >= s.maxBufferBytes {
+		return true
+	}
 	// Optional safety/legacy triggers (disabled unless configured).
 	if s.maxBufferRecords > 0 && s.totalBuffered >= s.maxBufferRecords {
 		return true
 	}
-	if s.flushMaxRows > 0 && len(buf.rows) >= s.flushMaxRows {
+	if s.flushMaxRows > 0 && buf.count() >= s.flushMaxRows {
 		return true
 	}
-	if s.flushMaxBlock > 0 && buf.last-buf.first+1 >= s.flushMaxBlock {
+	if s.flushMaxBlock > 0 && buf.count() > 0 && buf.last-buf.first+1 >= s.flushMaxBlock {
 		return true
 	}
 	return false
@@ -896,6 +948,7 @@ func (s *Sink) flushCommitLocked(ctx context.Context, opts flushOptions) error {
 			return err
 		}
 		s.pending = nil
+		s.setInflightBytes(0)
 	}
 	// A journal not backed by an in-memory pending batch means a previous
 	// process (or a failed startup recovery) left an interrupted commit.
@@ -936,7 +989,7 @@ func (s *Sink) flushCommitLocked(ctx context.Context, opts flushOptions) error {
 	selected := map[string]*entityBuffer{}
 	for _, e := range entities {
 		buf := s.buffers[e]
-		if buf == nil || len(buf.rows) == 0 {
+		if buf == nil || buf.count() == 0 {
 			continue
 		}
 		if !hasTarget || len(opts.only) > 0 {
@@ -944,29 +997,34 @@ func (s *Sink) flushCommitLocked(ctx context.Context, opts flushOptions) error {
 			delete(s.buffers, e)
 			continue
 		}
-		var take, keep []map[string]any
-		for _, row := range buf.rows {
-			if cursorOf(row) <= target {
-				take = append(take, row)
-			} else {
-				keep = append(keep, row)
-			}
+		// Fast paths: the whole buffer is eligible (common flush) or nothing
+		// is eligible (watermark behind every buffered row).
+		if buf.last <= target {
+			selected[e] = buf
+			delete(s.buffers, e)
+			continue
 		}
-		if len(take) > 0 {
-			nb := &entityBuffer{rows: take, since: buf.since, bytes: estimateRowsBytes(take)}
-			nb.first, nb.last = rangeOfRows(take)
-			selected[e] = nb
+		if buf.first > target {
+			continue
 		}
-		if len(keep) > 0 {
-			buf.rows = keep
-			buf.first, buf.last = rangeOfRows(keep)
-			buf.bytes = estimateRowsBytes(keep)
-			s.buffers[e] = buf
+		take, keep := splitEntityBufferByCursor(buf, target)
+		if take != nil {
+			selected[e] = take
+		}
+		if keep != nil {
+			s.buffers[e] = keep
 		} else {
 			delete(s.buffers, e)
 		}
 	}
 	s.recalcLocked()
+	var selectedBytes int64
+	for _, b := range selected {
+		selectedBytes += b.bytes
+	}
+	if len(selected) > 0 {
+		s.inflightBytes = selectedBytes
+	}
 	s.mu.Unlock()
 
 	if len(selected) == 0 {
@@ -983,51 +1041,91 @@ func (s *Sink) flushCommitLocked(ctx context.Context, opts flushOptions) error {
 	if saveCP && hasTarget {
 		batch.journal.TargetCursor = target
 	}
+	appendChunks := func(entity string, since time.Time, chunks []encodedChunk) {
+		for i, chunk := range chunks {
+			key := HiveKey(s.prefix, s.chainSlug, entity, chunk.first, chunk.last, since)
+			if len(chunks) > 1 {
+				key = strings.TrimSuffix(key, ".parquet") + fmt.Sprintf("-p%03d.parquet", i)
+			}
+			batch.objects = append(batch.objects, batchObject{
+				journalObject: journalObject{
+					Entity: entity, TempKey: stagingKey(s.prefix, batchID, key), FinalKey: key,
+					Rows: chunk.rows, First: chunk.first, Last: chunk.last,
+					SHA256: sha256Hex(chunk.body),
+				},
+				body: chunk.body, bodyLen: len(chunk.body),
+			})
+		}
+	}
+	failSelected := func() {
+		// Requeue while the detached batch is still counted as inflight so a
+		// concurrent Send can never observe a transient under-count.
+		s.requeueSelected(selected)
+		s.setInflightBytes(0)
+	}
 	for _, entity := range entities {
 		buf := selected[entity]
-		if buf == nil || len(buf.rows) == 0 {
+		if buf == nil || buf.count() == 0 {
 			continue
 		}
-		for _, group := range groupByEventDate(buf.rows, buf.since) {
-			chunks, err := encodeChunks(entity, group.rows, s.targetFileBytes, s.maxFileBytes)
+		if buf.layout == nil {
+			for _, group := range groupByEventDate(buf.rows, buf.since) {
+				chunks, err := encodeChunks(entity, group.rows, s.targetFileBytes, s.maxFileBytes)
+				if err != nil {
+					if s.logger != nil {
+						s.logger.Warn("storage.encode_failed", "entity", entity, "error", err.Error())
+					}
+					// Put rows back so a transient encode/config error does not drop data.
+					failSelected()
+					return err
+				}
+				appendChunks(entity, group.eventTime, chunks)
+			}
+			continue
+		}
+		for _, group := range groupCompactByEventDate(buf, buf.since) {
+			chunks, err := encodeCompactChunks(buf.layout, buf, group.indices, s.targetFileBytes, s.maxFileBytes)
 			if err != nil {
 				if s.logger != nil {
 					s.logger.Warn("storage.encode_failed", "entity", entity, "error", err.Error())
 				}
-				// Put rows back so a transient encode/config error does not drop data.
-				s.requeueSelected(selected)
+				failSelected()
 				return err
 			}
-			since := group.eventTime
-			for i, chunk := range chunks {
-				key := HiveKey(s.prefix, s.chainSlug, entity, chunk.first, chunk.last, since)
-				if len(chunks) > 1 {
-					key = strings.TrimSuffix(key, ".parquet") + fmt.Sprintf("-p%03d.parquet", i)
-				}
-				obj := batchObject{
-					journalObject: journalObject{
-						Entity: entity, TempKey: stagingKey(s.prefix, batchID, key), FinalKey: key,
-						Rows: len(chunk.rows), First: chunk.first, Last: chunk.last,
-						SHA256: sha256Hex(chunk.body),
-					},
-					body: chunk.body,
-				}
-				batch.objects = append(batch.objects, obj)
-			}
+			appendChunks(entity, group.eventTime, chunks)
 		}
 	}
 	if err := writeJournal(s.journalPath, batch.toJournal()); err != nil {
 		if s.logger != nil {
 			s.logger.Warn("storage.journal_write_failed", "error", err.Error())
 		}
-		s.requeueSelected(selected)
+		failSelected()
 		return err
+	}
+	var totalBodyBytes int64
+	for i := range batch.objects {
+		totalBodyBytes += int64(batch.objects[i].bodyLen)
+	}
+	if totalBodyBytes > selectedBytes {
+		s.setInflightBytes(totalBodyBytes)
+	}
+	// Rows have been encoded into the batch objects and journaled; release
+	// the compact buffers before upload so they can be reclaimed.
+	for _, b := range selected {
+		b.releaseRows()
 	}
 	if err := s.finishBatchLocked(ctx, batch); err != nil {
 		s.pending = batch
 		return err
 	}
+	s.setInflightBytes(0)
 	return nil
+}
+
+func (s *Sink) setInflightBytes(n int64) {
+	s.mu.Lock()
+	s.inflightBytes = n
+	s.mu.Unlock()
 }
 
 // requeue puts detached rows back at the front-ish of the entity buffer.
@@ -1036,24 +1134,36 @@ func (s *Sink) requeue(entity string, buf *entityBuffer) {
 	defer s.mu.Unlock()
 	cur := s.buffers[entity]
 	if cur == nil {
-		if buf.bytes == 0 && len(buf.rows) > 0 {
-			buf.bytes = estimateRowsBytes(buf.rows)
+		if buf.bytes == 0 {
+			buf.bytes = estimateBufferBytes(buf)
 		}
 		s.buffers[entity] = buf
 	} else {
-		if buf.bytes == 0 && len(buf.rows) > 0 {
-			buf.bytes = estimateRowsBytes(buf.rows)
+		if buf.bytes == 0 {
+			buf.bytes = estimateBufferBytes(buf)
 		}
-		cur.rows = append(buf.rows, cur.rows...)
-		cur.bytes += buf.bytes
-		cur.first, cur.last = rangeOfRows(cur.rows)
+		prependBuffer(cur, buf)
 	}
 	s.recalcLocked()
 }
 
+func estimateBufferBytes(buf *entityBuffer) int64 {
+	if buf == nil {
+		return 0
+	}
+	if buf.layout == nil {
+		return estimateRowsBytes(buf.rows)
+	}
+	var total int64
+	for _, n := range buf.sizes {
+		total += n
+	}
+	return total
+}
+
 func (s *Sink) requeueSelected(selected map[string]*entityBuffer) {
 	for e, b := range selected {
-		if b != nil && len(b.rows) > 0 {
+		if b != nil && b.count() > 0 {
 			s.requeue(e, b)
 		}
 	}
@@ -1066,10 +1176,10 @@ func (s *Sink) recalcLocked() {
 		if buf == nil {
 			continue
 		}
-		if buf.bytes == 0 && len(buf.rows) > 0 {
-			buf.bytes = estimateRowsBytes(buf.rows)
+		if buf.bytes == 0 && buf.count() > 0 {
+			buf.bytes = estimateBufferBytes(buf)
 		}
-		total += len(buf.rows)
+		total += buf.count()
 		bytes += buf.bytes
 	}
 	s.totalBuffered = total
@@ -1095,7 +1205,7 @@ func (s *Sink) finishBatchLocked(ctx context.Context, batch *flushBatch) error {
 			}
 			if s.logger != nil {
 				s.logger.Debug("storage.staging", "entity", obj.Entity, "temp_key", obj.TempKey,
-					"rows", obj.Rows, "bytes", len(obj.body))
+					"rows", obj.Rows, "bytes", obj.bodyLen)
 			}
 			if err := au.Stage(ctx, obj.TempKey, obj.body); err != nil {
 				if s.logger != nil {
@@ -1126,12 +1236,13 @@ func (s *Sink) finishBatchLocked(ctx context.Context, batch *flushBatch) error {
 				return err
 			}
 			obj.Committed = true
+			obj.body = nil
 			if werr := writeJournal(s.journalPath, batch.toJournal()); werr != nil && s.logger != nil {
 				s.logger.Warn("storage.journal_write_failed", "error", werr.Error())
 			}
 			if s.logger != nil {
 				s.logger.Debug("storage.flushed", "entity", obj.Entity, "key", obj.FinalKey,
-					"rows", obj.Rows, "bytes", len(obj.body))
+					"rows", obj.Rows, "bytes", obj.bodyLen)
 			}
 		}
 	} else {
@@ -1142,7 +1253,7 @@ func (s *Sink) finishBatchLocked(ctx context.Context, batch *flushBatch) error {
 			}
 			if s.logger != nil {
 				s.logger.Debug("storage.flushing", "entity", obj.Entity, "key", obj.FinalKey,
-					"rows", obj.Rows, "bytes", len(obj.body))
+					"rows", obj.Rows, "bytes", obj.bodyLen)
 			}
 			if obj.body == nil {
 				_ = writeJournal(s.journalPath, batch.toJournal())
@@ -1156,12 +1267,13 @@ func (s *Sink) finishBatchLocked(ctx context.Context, batch *flushBatch) error {
 				return err
 			}
 			obj.Committed = true
+			obj.body = nil
 			if werr := writeJournal(s.journalPath, batch.toJournal()); werr != nil && s.logger != nil {
 				s.logger.Warn("storage.journal_write_failed", "error", werr.Error())
 			}
 			if s.logger != nil {
 				s.logger.Debug("storage.flushed", "entity", obj.Entity, "key", obj.FinalKey,
-					"rows", obj.Rows, "bytes", len(obj.body))
+					"rows", obj.Rows, "bytes", obj.bodyLen)
 			}
 		}
 	}
@@ -1178,7 +1290,7 @@ func (s *Sink) finishBatchLocked(ctx context.Context, batch *flushBatch) error {
 	have := false
 	for _, obj := range batch.objects {
 		total += obj.Rows
-		totalBytes += int64(len(obj.body))
+		totalBytes += int64(obj.bodyLen)
 		if !have || obj.First < first {
 			first = obj.First
 		}
@@ -1409,7 +1521,6 @@ func (s *Sink) saveCheckpoint(cursor int64) error {
 
 func (s *Sink) recordFlushFailure(err error, dur time.Duration) {
 	s.statsMu.Lock()
-	defer s.statsMu.Unlock()
 	s.flushing = false
 	s.retryPending = true
 	s.flushStats.failedBatches++
@@ -1417,6 +1528,18 @@ func (s *Sink) recordFlushFailure(err error, dur time.Duration) {
 	s.flushStats.hasDuration = true
 	if err != nil {
 		s.flushStats.lastError = utils.SanitizeMessage(err.Error(), 256)
+	}
+	s.statsMu.Unlock()
+	s.notifyRetry()
+}
+
+func (s *Sink) notifyRetry() {
+	if s.retryCh == nil {
+		return
+	}
+	select {
+	case s.retryCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -1442,6 +1565,9 @@ func (s *Sink) activeTriggerPolicy() string {
 	}
 	if s.targetFileBytes > 0 {
 		parts = append(parts, "target_file_size")
+	}
+	if s.maxBufferBytes > 0 {
+		parts = append(parts, "max_buffer_bytes")
 	}
 	if s.maxBufferConfigured {
 		parts = append(parts, "max_buffer_records")
@@ -1472,14 +1598,14 @@ func (s *Sink) Snapshot() *SinkSnapshot {
 	}
 	entities := make([]EntityBufferSnapshot, 0, len(s.buffers))
 	for name, buf := range s.buffers {
-		if buf == nil || len(buf.rows) == 0 {
+		if buf == nil || buf.count() == 0 {
 			continue
 		}
 		if buf.bytes == 0 {
-			buf.bytes = estimateRowsBytes(buf.rows)
+			buf.bytes = estimateBufferBytes(buf)
 		}
 		var firstPtr, lastPtr *int64
-		if len(buf.rows) > 0 {
+		if buf.count() > 0 {
 			first := buf.first
 			last := buf.last
 			firstPtr = &first
@@ -1487,7 +1613,7 @@ func (s *Sink) Snapshot() *SinkSnapshot {
 		}
 		entities = append(entities, EntityBufferSnapshot{
 			Entity:         name,
-			BufferedRows:   int64(len(buf.rows)),
+			BufferedRows:   int64(buf.count()),
 			EstimatedBytes: buf.bytes,
 			FirstCursor:    firstPtr,
 			LastCursor:     lastPtr,
@@ -1507,6 +1633,7 @@ func (s *Sink) Snapshot() *SinkSnapshot {
 		MaxRows:             s.flushMaxRows,
 		MaxBlocks:           s.flushMaxBlock,
 		MaxBufferRecords:    s.maxBufferRecords,
+		MaxBufferBytes:      s.maxBufferBytes,
 	}
 
 	s.statsMu.Lock()
@@ -1554,22 +1681,94 @@ func (s *Sink) Snapshot() *SinkSnapshot {
 
 func (s *Sink) flushLoop(ctx context.Context) {
 	dlog("flushloop-start", "interval", s.flushInterval.String())
-	t := time.NewTicker(s.flushInterval)
-	defer t.Stop()
+	var flushTimer *time.Timer
+	var flushC <-chan time.Time
+	if s.flushInterval > 0 {
+		flushTimer = time.NewTimer(s.flushInterval)
+		defer flushTimer.Stop()
+		flushC = flushTimer.C
+	}
+	retryBase := s.retryBase
+	if retryBase <= 0 {
+		retryBase = time.Second
+	}
+	retryMax := s.retryMax
+	if retryMax < retryBase {
+		retryMax = retryBase
+	}
+	retryDelay := retryBase
+	var retryTimer *time.Timer
+	var retryC <-chan time.Time
+
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+			retryC = nil
+		}
+	}
+	defer stopRetry()
+
+	scheduleRetry := func() {
+		if retryTimer != nil {
+			return
+		}
+		retryTimer = time.NewTimer(retryDelay)
+		retryC = retryTimer.C
+		retryDelay *= 2
+		if retryDelay > retryMax {
+			retryDelay = retryMax
+		}
+	}
+
+	attempt := func() {
+		// Background timeout so a periodic/retry commit is not aborted
+		// mid-upload when the process receives SIGTERM; Close() also performs
+		// the final flush explicitly.
+		fctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		err := s.FlushAll(fctx)
+		cancel()
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("storage.flush_retry_failed", "error", err.Error())
+			}
+			scheduleRetry()
+			return
+		}
+		retryDelay = retryBase
+		stopRetry()
+		// Drain a queued failure notification from the attempt that just
+		// succeeded (or an overlapping caller) so it cannot trigger a stale
+		// extra retry cycle.
+		select {
+		case <-s.retryCh:
+		default:
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-flushC:
 			dlog("flushloop-tick")
-			// Use a background timeout so an in-flight commit is not aborted
-			// mid-upload when the process receives SIGTERM; Close() also
-			// performs the final flush explicitly.
-			fctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-			if err := s.FlushAll(fctx); err != nil && s.logger != nil {
-				s.logger.Warn("storage.interval_flush_failed", "error", err.Error())
+			if flushTimer != nil {
+				flushTimer.Reset(s.flushInterval)
 			}
-			cancel()
+			attempt()
+		case <-s.retryCh:
+			// A flush failed outside this loop (Send/timer/checkpoint). If a
+			// retry timer is already pending, keep its current backoff.
+			scheduleRetry()
+		case <-retryC:
+			retryTimer = nil
+			retryC = nil
+			attempt()
 		}
 	}
 }

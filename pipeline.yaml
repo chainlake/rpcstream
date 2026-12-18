@@ -37,12 +37,12 @@ entities:
 
 erpc:
   project_id: main
-  # Compose-local eRPC gateway (docker-compose.yml -> erpc service).
-  # rpcstream runs with network_mode: host, so localhost:4000 is the
-  # published eRPC port. Full RPC path becomes
-  # http://localhost:4000/main/evm/1.
-  # Override with ERPC_BASE_URL env (see rpcstream/config/builder.py), e.g.
-  # a fast remote gateway over tailnet: ERPC_BASE_URL=http://clv001:30041.
+  # eRPC gateway base URL. docker-compose.yml overrides this with
+  # ERPC_BASE_URL=http://erpc:4000 (Compose service DNS) for rpcstream;
+  # host-side runs use the published localhost:4000 endpoint.
+  # Full RPC path becomes http://<base>/main/evm/1.
+  # Override with ERPC_BASE_URL env (see rpcstream/config/builder.py) to use
+  # another reachable gateway.
   # K8s production endpoint: "http://erpc-service.erpc.svc:4000/main/evm/56".
   base_url: http://localhost:4000
   timeout_sec: 10
@@ -102,6 +102,7 @@ s3:
   #   - interval_seconds: max flush interval (5 min)
   #   - target_file_size_mb: target Parquet file size (128-256 MB range)
   #   - max_file_size_mb: hard per-file cap (512 MB)
+  #   - max_buffer_bytes_mb: estimated buffered-payload memory budget (32 MB)
   #   - flush_on_shutdown: final flush + checkpoint on graceful stop
   # Legacy flat keys (flush_interval_sec / flush_max_rows / flush_max_blocks)
   # and optional max_buffer_records remain accepted as lower-precedence safety
@@ -110,6 +111,7 @@ s3:
     interval_seconds: 300
     target_file_size_mb: 128
     max_file_size_mb: 512
+    max_buffer_bytes_mb: 32
     flush_on_shutdown: true
   # Local JSON checkpoint (docker volume); mirrored to S3 _checkpoint/ prefix.
   # A sibling checkpoint.json.journal makes in-flight batches crash-recoverable.
@@ -136,6 +138,7 @@ databricks:
     interval_seconds: 300
     target_file_size_mb: 128
     max_file_size_mb: 512
+    max_buffer_bytes_mb: 32
     flush_on_shutdown: true
   # Local JSON checkpoint (docker volume). Resume is driven by this file;
   # the checkpoint JSON is also mirrored into the volume _checkpoint/ dir.

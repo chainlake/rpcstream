@@ -94,6 +94,8 @@ Semantics:
   Debugging a specific block and tracing ingestion behavior
 - [observability.md](observability.md)
   Tracing, metrics, and logs
+- [monitoring/uptime-kuma.md](monitoring/uptime-kuma.md)
+  Optional Uptime Kuma monitoring setup, verified monitor configs, heartbeat and limitations
 - [rpcstream_progress_dashboard.png](rpcstream_progress_dashboard.png)
   Benchmark progress dashboard screenshot
 - [e2e_lantency.md](e2e_lantency.md)

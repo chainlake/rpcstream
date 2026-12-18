@@ -146,7 +146,8 @@ type FlushConfig struct {
 	IntervalSeconds  float64 `yaml:"interval_seconds"` // max flush interval
 	TargetFileSizeMB float64 `yaml:"target_file_size_mb"`
 	MaxFileSizeMB    float64 `yaml:"max_file_size_mb"`
-	MaxBufferRecords int     `yaml:"max_buffer_records"` // optional safety trigger (0 = auto)
+	MaxBufferRecords int     `yaml:"max_buffer_records"`  // optional safety trigger (0 = auto)
+	MaxBufferBytesMB float64 `yaml:"max_buffer_bytes_mb"` // estimated buffered payload budget
 	MaxBlocks        int64   `yaml:"max_blocks"`
 	MaxRows          int     `yaml:"max_rows"`
 	FlushOnShutdown  *bool   `yaml:"flush_on_shutdown"`
@@ -154,7 +155,7 @@ type FlushConfig struct {
 
 func (f FlushConfig) isZero() bool {
 	return f.IntervalSeconds == 0 && f.TargetFileSizeMB == 0 && f.MaxFileSizeMB == 0 &&
-		f.MaxBufferRecords == 0 && f.MaxBlocks == 0 && f.MaxRows == 0 &&
+		f.MaxBufferRecords == 0 && f.MaxBufferBytesMB == 0 && f.MaxBlocks == 0 && f.MaxRows == 0 &&
 		f.FlushOnShutdown == nil
 }
 
@@ -171,6 +172,9 @@ func (f FlushConfig) merge(other FlushConfig) FlushConfig {
 	}
 	if other.MaxBufferRecords > 0 {
 		f.MaxBufferRecords = other.MaxBufferRecords
+	}
+	if other.MaxBufferBytesMB > 0 {
+		f.MaxBufferBytesMB = other.MaxBufferBytesMB
 	}
 	if other.MaxBlocks > 0 {
 		f.MaxBlocks = other.MaxBlocks
@@ -385,6 +389,9 @@ func (c *PipelineConfig) EffectiveFlush(sinkType string) FlushConfig {
 	if out.MaxFileSizeMB < out.TargetFileSizeMB {
 		out.MaxFileSizeMB = out.TargetFileSizeMB
 	}
+	if out.MaxBufferBytesMB <= 0 {
+		out.MaxBufferBytesMB = 32
+	}
 	if out.FlushOnShutdown == nil {
 		v := true
 		out.FlushOnShutdown = &v
@@ -416,7 +423,7 @@ func (c *PipelineConfig) Validate() error {
 		return fmt.Errorf("checkpoint gap bounds must be >= 0")
 	}
 	for name, f := range map[string]FlushConfig{"flush": c.Flush, "s3.flush": c.S3.Flush, "databricks.flush": c.Databricks.Flush, "sink.flush": c.SinkFlush} {
-		if f.IntervalSeconds < 0 || f.TargetFileSizeMB < 0 || f.MaxFileSizeMB < 0 || f.MaxBufferRecords < 0 || f.MaxBlocks < 0 || f.MaxRows < 0 {
+		if f.IntervalSeconds < 0 || f.TargetFileSizeMB < 0 || f.MaxFileSizeMB < 0 || f.MaxBufferRecords < 0 || f.MaxBufferBytesMB < 0 || f.MaxBlocks < 0 || f.MaxRows < 0 {
 			return fmt.Errorf("%s values must be >= 0", name)
 		}
 		if f.TargetFileSizeMB > 0 && f.MaxFileSizeMB > 0 && f.TargetFileSizeMB > f.MaxFileSizeMB {

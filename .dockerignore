@@ -1,6 +1,4 @@
 # Go
-node_modules/
-web/dist/
 *.exe
 *.test
 *.out

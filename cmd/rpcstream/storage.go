@@ -41,6 +41,7 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 	scfg.MaxFileBytes = int64(flush.MaxFileSizeMB * 1024 * 1024)
 	scfg.MaxBufferRecords = flush.MaxBufferRecords
 	scfg.MaxTotalRows = flush.MaxBufferRecords
+	scfg.MaxBufferBytes = int64(flush.MaxBufferBytesMB * 1024 * 1024)
 	scfg.FlushMaxRows = flush.MaxRows
 	scfg.FlushMaxBlock = flush.MaxBlocks
 	scfg.FlushOnShutdown = flushSet

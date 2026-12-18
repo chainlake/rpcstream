@@ -39,7 +39,8 @@ type batchJournal struct {
 
 type batchObject struct {
 	journalObject
-	body []byte
+	body    []byte
+	bodyLen int
 }
 
 type flushBatch struct {

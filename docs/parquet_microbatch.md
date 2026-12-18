@@ -13,7 +13,8 @@ advances the checkpoint. The Kafka realtime path (`sink: kafka`) is unchanged.
 | Max Flush Interval | 5 minutes (`interval_seconds: 300`) |
 | Target Parquet file size | 128–256 MB (`target_file_size_mb`, default 128) |
 | Max file size | 512 MB (`max_file_size_mb` hard cap) |
-| Flush condition | Max interval reached OR buffered data reaches target file size |
+| Buffered payload budget | 32 MB (`max_buffer_bytes_mb`, estimated payload bytes across all entities) |
+| Flush condition | Max interval reached OR buffered payload budget reached OR buffered data reaches target file size |
 | File format | Parquet + Snappy |
 | File naming | `part-<first>-<last>.parquet` (zero-padded 10-digit cursor range as deterministic ID; multi-chunk `part-<first>-<last>-p000.parquet`) |
 | File write | Write all temp Parquet files locally under `<checkpoint dir>/staging/<prefix>/_staging/<batch-id>/... (for Databricks prefix is empty)` on the persistent volume, then publish each final object atomically (`PutObject` for S3, `PUT ?overwrite=true` for Databricks) and delete the local temp files. SeaweedFS/S3 and the Databricks Volume store only final Parquet files and `_checkpoint/checkpoint.json` |
@@ -27,6 +28,7 @@ sink:
     interval_seconds: 300
     target_file_size_mb: 128
     max_file_size_mb: 512
+    max_buffer_bytes_mb: 32
     flush_on_shutdown: true
 ```
 
@@ -39,6 +41,7 @@ sink:
     interval_seconds: 300
     target_file_size_mb: 128
     max_file_size_mb: 512
+    max_buffer_bytes_mb: 32
     flush_on_shutdown: true
 ```
 
@@ -51,15 +54,41 @@ The same `flush:` block can also be placed at root level (shared by all object s
 4. Inline `sink.flush:`
 
 Defaults: `interval_seconds=300`, `target_file_size_mb=128` (recommended 128–256 and must not exceed
-`max_file_size_mb`), `max_file_size_mb=512`, `flush_on_shutdown=true`.
+`max_file_size_mb`), `max_file_size_mb=512`, `max_buffer_bytes_mb=32`, `flush_on_shutdown=true`.
+`max_buffer_bytes_mb` caps the estimated buffered payload across all entities (a conservative size
+estimate, not a strict Go heap guarantee); it flushes when reached and counts in-flight batches for
+backpressure. Rows are buffered in a compact column-aligned layout instead of per-row Go maps, and
+Parquet encoding streams rows through a reused scratch row rather than materializing the whole
+batch.
 Sink aliases normalized: `databricks_volume` / `databricks-volumes` / `databricks_volumes` -> `databricks`;
 `s3` / `parquet` / `parquet-s3` -> `parquet_s3`.
+
+### Memory budget accounting and bounds
+
+`max_buffer_bytes_mb` (default 32) is a soft **estimated buffered payload** budget measured by
+`estimateRowBytes` across active compact entity buffers plus `inflightBytes` for the serialized
+flush/pending batch. It is not a strict Go heap/RSS limit: actual process memory also includes Go
+string/interface overhead, slice spare capacity, journal metadata, Parquet writer/compressor page
+buffers, and temporary encoding allocations.
+
+Budget checks and appends are performed under the sink mutex. Because a `Send` call accepts its
+entire per-cursor `rows` slice atomically before triggering a flush, the worst-case active-buffer
+overshoot is bounded by one `Send` batch per concurrent engine worker (engine workers are bounded by
+`erpc.inflight.max_inflight`, default 20) plus the active budget. While one batch is flushing or
+retained as pending, new rows can refill up to the same budget and then either wait for
+`inflightBytes` to drain or block on the serialized flush. Failed pending batches remain accounted
+for and are retried with bounded exponential backoff (1s -> 2s -> ... -> 30s) by the sink
+maintenance loop, independent of new incoming rows. Correctness and checkpoint durability take
+priority over the nominal budget; the budget never drops rows.
 
 ## 2. Triggers and File Splitting
 
 A micro-batch is triggered by any of the following (`internal/storage/sink.go`):
 
 - **Max interval**: `flushLoop` calls `FlushAll` every `interval_seconds` (default 300s).
+- **Buffered payload budget**: when the accumulated estimated buffered bytes across all entities
+  reach `max_buffer_bytes_mb` (default 32MB), `Send` triggers a flush immediately; while an
+  in-flight flush retains memory, new rows wait for the budget to drain (backpressure).
 - **Target file size**: when the accumulated estimated buffered bytes reach
   `target_file_size_mb` (default 128MB), `Send` triggers a flush immediately. After encoding, the
   actual Parquet bytes are split against the `max_file_size_mb` (512MB) hard cap; a single

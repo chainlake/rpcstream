@@ -16,7 +16,7 @@
 #
 #   # Databricks Volumes (no Kafka, no local S3):
 #   SINK_TYPE=databricks DATABRICKS_HOST=https://<ws>.cloud.databricks.com \
-#     DATABRICKS_TOKEN=dapi... ERPC_BASE_URL=http://clv001:30041 \
+#     DATABRICKS_TOKEN=dapi... \
 #     docker compose up -d --build
 #
 #   docker compose logs -f rpcstream            # follow job output
@@ -51,9 +51,10 @@
 #   - SINK_TYPE selects the sink (kafka | parquet_s3 | databricks); only the
 #     matching backend needs to run. SeaweedFS is behind the `s3` profile so
 #     `up` alone never starts it; use `--profile s3` for parquet_s3 mode.
-#   - network_mode: host lets the rpcstream container reach eRPC
-#     (localhost:4000), S3 (localhost:9000) and Kafka hosts exactly as on
-#     the host.
+#   - rpcstream joins the Compose network so erpc/seaweed are reached by
+#     service DNS (erpc:4000, seaweed:8333) and Uptime Kuma can reach the
+#     rpcstream service at rpcstream:8080. Host port 8080 is published for
+#     local health/API checks.
 #   - erpc has no container healthcheck (same as chainlake-infra's erpc
 #     docker setup); if rpcstream starts before erpc is warm it restarts once
 #     via restart: unless-stopped and resumes from the checkpoint file.
@@ -155,7 +156,8 @@ services:
     # Watchtower (auto-update profile) only touches labeled containers.
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
-    network_mode: host
+    ports:
+      - "${HEALTH_PORT:-8080}:${HEALTH_PORT:-8080}"
     depends_on:
       data-init:
         condition: service_completed_successfully
@@ -179,11 +181,10 @@ services:
       # -> Developer -> Access tokens.
       DATABRICKS_HOST: ${DATABRICKS_HOST:-}
       DATABRICKS_TOKEN: ${DATABRICKS_TOKEN:-}
-      # Fast remote eRPC over tailnet (clv001 has direct public-RPC access;
-      # local eRPC goes through the WG tunnel and is ~10x slower).
-      # Unset ERPC_BASE_URL to use the default below; set it empty to fall
-      # back to the compose-local erpc service (pipeline yaml base_url).
-      ERPC_BASE_URL: ${ERPC_BASE_URL-http://clv001:30041}
+      # eRPC gateway base URL. Defaults to the compose-local erpc service.
+      ERPC_BASE_URL: ${ERPC_BASE_URL:-http://erpc:4000}
+      # S3-compatible endpoint. Defaults to the compose-local seaweed service.
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweed:8333}
       HEALTH_PORT: ${HEALTH_PORT:-8080}
       # Push monitor for Kuma: set to the Push URL from Kuma UI
       # (Monitor Type: Push -> Copy Push URL). When set, every successful
@@ -228,7 +229,7 @@ services:
     # Build: deploy/docker/Dockerfile.prefect-worker
     image: ${PREFECT_WORKER_IMAGE:-rpcstream-prefect-worker:latest}
     container_name: rpcstream-prefect-worker
-    command: ["prefect", "worker", "start", "--pool", "clv001-process"]
+    command: ["prefect", "worker", "start", "--pool", "rpcstream-process"]
     # Host networking like rpcstream: bridge MTU breaks TLS handshakes
     # to external endpoints on WG-tunnel hosts; host netns avoids it.
     # Also lets the worker reach prefect-server via localhost:4200.
@@ -246,7 +247,7 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
       DATABRICKS_HOST: ${DATABRICKS_HOST:-}
       DATABRICKS_TOKEN: ${DATABRICKS_TOKEN:-}
-      ERPC_BASE_URL: ${ERPC_BASE_URL-http://clv001:30041}
+      ERPC_BASE_URL: ${ERPC_BASE_URL:-http://localhost:4000}
       # Backfill uses a SEPARATE checkpoint so it never clobbers realtime.
       CHECKPOINT_PATH: /app/data/checkpoint-backfill.json
       HEALTH_PORT: 0
@@ -266,10 +267,11 @@ services:
           memory: 1G
 
   uptime-kuma:
-    profiles: ["kuma"]
-    image: louislam/uptime-kuma:2
+    profiles: ["monitoring"]
+    image: louislam/uptime-kuma:2.5.13
     container_name: uptime-kuma
-    network_mode: host
+    ports:
+      - "127.0.0.1:3001:3001"
     volumes:
       - uptime-data:/app/data
     restart: unless-stopped
