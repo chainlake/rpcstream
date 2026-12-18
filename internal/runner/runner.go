@@ -150,6 +150,7 @@ func (r *Runner) RunBackfill(ctx context.Context, src planner.CursorSource) Stat
 	for i := 0; i < workers; i++ {
 		go worker()
 	}
+dispatch:
 	for {
 		c, ok, err := src.NextCursor(ctx)
 		if err != nil || !ok {
@@ -158,7 +159,7 @@ func (r *Runner) RunBackfill(ctx context.Context, src planner.CursorSource) Stat
 		select {
 		case jobs <- job{cursor: c}:
 		case <-ctx.Done():
-			break
+			break dispatch
 		}
 	}
 	close(jobs)

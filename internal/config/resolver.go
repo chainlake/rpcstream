@@ -39,6 +39,7 @@ type RuntimeConfig struct {
 	S3           *S3Config
 	Databricks   *DatabricksConfig
 	Kafka        KafkaRuntimeView
+	Flush        FlushConfig
 }
 
 type CheckpointRuntime struct {
@@ -112,6 +113,7 @@ func Resolve(cfg *PipelineConfig) (*RuntimeConfig, error) {
 	if sinkType == "" {
 		sinkType = "kafka"
 	}
+	sinkType = NormalizeSinkType(sinkType)
 
 	erpcBase := os.Getenv("ERPC_BASE_URL")
 	if erpcBase == "" {
@@ -251,6 +253,7 @@ func Resolve(cfg *PipelineConfig) (*RuntimeConfig, error) {
 		db := cfg.Databricks
 		rt.Databricks = &db
 	}
+	rt.Flush = cfg.EffectiveFlush(sinkType)
 	// Gap policy defaults (mirror schema defaults when file omits them).
 	if rt.Checkpoint.MaxGapAgeSec == 0 && cfg.Checkpoint.MaxGapAgeSec == 0 {
 		// Distinguish explicit 0 (disabled) from missing: missing decodes to 0 too.

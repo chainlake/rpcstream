@@ -181,7 +181,7 @@ Ignore saved progress and start from the current chainhead.
 
 `pipeline.yaml` describes:
 
-- sink selector (`sink: kafka | parquet_s3 | databricks`, or `SINK_TYPE` env)
+- sink selector (`sink: kafka | parquet_s3 | databricks | databricks_volume`, or `SINK_TYPE` env; a mapping `sink: {type: ..., flush: {...}}` is also accepted)
 - chain and network
 - entities to ingest
 - RPC endpoint and inflight settings (`ERPC_BASE_URL` env overrides `erpc.base_url`, e.g. a fast remote gateway over tailnet)
@@ -225,7 +225,19 @@ Raw rows are buffered per entity and flushed as one Parquet object per flush und
 {prefix}/chain=<chain>-<network>/entity=<entity>/event_date=<date>/part-<first>-<last>.parquet
 ```
 
-Filenames use zero-padded 10-digit block numbers (`part-0000000100-0000000199.parquet`) so reprocessed ranges overwrite the same object (idempotent reruns; downstream bronze dedupes on `(block_number, id)`). Flush cadence is bounded by rows, cursor span, or time (`s3.flush_*`); delivery futures resolve on flush while durability is enforced at checkpoint time (the checkpoint file only advances past persisted objects).
+Files are **Parquet + Snappy** named with their zero-padded block range (`part-<first>-<last>.parquet`), so replaying the same backfill/reorg range overwrites the same object (downstream bronze also dedupes on `(block_number, id)`). Writes are micro-batched: flush when the max interval is reached (default 5 min) or buffered data reaches the target size (default 128MB, configurable 128–256MB; hard cap 512MB), plus flush on shutdown:
+
+```yaml
+sink:
+  type: parquet_s3
+  flush:
+    interval_seconds: 300
+    target_file_size_mb: 128
+    max_file_size_mb: 512
+    flush_on_shutdown: true
+```
+
+Each batch writes ALL temporary Parquet files locally under `<checkpoint dir>/staging/<prefix>/_staging/<batch-id>/...` first, then atomically publishes them to final Hive keys (`PutObject` / Databricks `PUT ?overwrite=true`), deletes the local temp files, persists a local journal, and only then advances the checkpoint (local atomic rename + `_checkpoint/` mirror). SeaweedFS/S3 and Databricks only store final Parquet files and `_checkpoint/checkpoint.json` (no remote `_staging/`). On restart the journal promotes staged objects / skips already-committed ones / discards unrecoverable partial batches so checkpoints never pass missing data. See [docs/parquet_microbatch.md](docs/parquet_microbatch.md) for the full protocol, failure matrix, and Docker E2E tests (`./test/e2e/run.sh`). Legacy `s3.flush_*` flat fields remain supported with lower precedence.
 
 Works against MinIO, SeaweedFS, RustFS, or real S3 — only the endpoint and credentials change. The local stack (`docker-compose.yml`) runs SeaweedFS on `:9000` with a filer file-browser on `:8888`.
 
@@ -238,7 +250,7 @@ SINK_TYPE=databricks DATABRICKS_HOST=https://<ws>.cloud.databricks.com \
   DATABRICKS_TOKEN=dapi... docker compose up -d --build
 ```
 
-Uploads cross the internet, so the defaults favor fewer, larger files than the LAN-oriented S3 sink (`flush_interval_sec: 600`). The token is only ever read from the environment and never logged or committed.
+Uses the same micro-batch flush policy (`sink.type: databricks_volume` is accepted as an alias) and crash-recovery commit protocol as `parquet_s3`; temporary Parquet files stay on the local persistent checkpoint volume (`<checkpoint dir>/staging/...`), and each final object is published by one atomic `PUT ...?overwrite=true` (only final Parquet files and `_checkpoint/checkpoint.json` live in the Databricks Volume). Credentials are only ever read from the environment and never logged or committed.
 
 ## Backfills: Scheduled or On-Demand
 
@@ -324,7 +336,10 @@ rpcstream/                          # Go streaming engine (single static binary)
 ├── docker-compose.yml     # erpc + seaweed + rpcstream (Go)
 ├── deploy/
 │   ├── docker/Dockerfile  # Go distroless image (52.8 MB)
-│   └── k8s/rpcstream-go-deploy.yaml
+│   └── k8s/rpcstream-go-deploy.yaml  # minimal sample; full examples in k8s/realtime-ingestion-kafka and k8s/batch-ingestion-s3
+├── k8s/
+│   ├── realtime-ingestion-kafka/  # Ethereum realtime -> Kafka (Deployment)
+│   └── batch-ingestion-s3/        # Ethereum backfill -> Parquet S3 (Job + PVC)
 ├── erpc.yaml              # eRPC gateway config (upstreams rendered at start)
 ├── docker/
 │   ├── erpc/              # upstream catalog renderer + template + snapshot

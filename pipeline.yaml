@@ -1,8 +1,14 @@
 # Chainlake Flow runtime config -- single file for all sinks.
 #
 # Sink selector (`sink:` below): "kafka" writes Avro to Kafka topics,
-# "parquet_s3" writes Parquet objects to S3-compatible storage. The kafka
+# "parquet_s3" writes Parquet objects to S3-compatible storage,
+# "databricks"/"databricks_volume" writes to a Unity Catalog Volume. The kafka
 # and s3 sections coexist; only the selected sink is connected at runtime.
+# `sink:` also accepts a mapping with an inline flush policy, e.g.
+#   sink:
+#     type: databricks_volume
+#     flush: {interval_seconds: 300, target_file_size_mb: 128,
+#             max_file_size_mb: 512, flush_on_shutdown: true}
 # Target selection never needs a second pipeline file.
 #
 # Local docker (SeaweedFS, no Kafka):
@@ -91,14 +97,22 @@ s3:
   secret_key_env: S3_SECRET_KEY
   region: us-east-1
   use_ssl: false
-  # Flush policy: first trigger wins.
-  #   - realtime (BSC ~3s/block): time trigger dominates -> one file per
-  #     entity every ~60s. Downstream bronze compacts these.
-  #   - backfill (fast catch-up): block/row triggers dominate -> large files.
-  flush_max_blocks: 600
-  flush_interval_sec: 60
-  flush_max_rows: 500_000
+  # Parquet micro-batch policy (Parquet + Snappy, range-ID filenames part-<first>-<last>.parquet):
+  # flush when max interval is reached OR buffered data reaches target size.
+  #   - interval_seconds: max flush interval (5 min)
+  #   - target_file_size_mb: target Parquet file size (128-256 MB range)
+  #   - max_file_size_mb: hard per-file cap (512 MB)
+  #   - flush_on_shutdown: final flush + checkpoint on graceful stop
+  # Legacy flat keys (flush_interval_sec / flush_max_rows / flush_max_blocks)
+  # and optional max_buffer_records remain accepted as lower-precedence safety
+  # triggers.
+  flush:
+    interval_seconds: 300
+    target_file_size_mb: 128
+    max_file_size_mb: 512
+    flush_on_shutdown: true
   # Local JSON checkpoint (docker volume); mirrored to S3 _checkpoint/ prefix.
+  # A sibling checkpoint.json.journal makes in-flight batches crash-recoverable.
   checkpoint_path: /app/data/checkpoint.json
 
 # Databricks Unity Catalog Volumes sink. Writes Parquet objects with the
@@ -118,9 +132,11 @@ databricks:
   # zone, so objects land directly under chain=<chain>-<network>/... .
   # (Empty string is valid; keep a value here only to add an extra level.)
   prefix: ""
-  flush_max_blocks: 200
-  flush_interval_sec: 600
-  flush_max_rows: 500_000
+  flush:
+    interval_seconds: 300
+    target_file_size_mb: 128
+    max_file_size_mb: 512
+    flush_on_shutdown: true
   # Local JSON checkpoint (docker volume). Resume is driven by this file;
   # the checkpoint JSON is also mirrored into the volume _checkpoint/ dir.
   checkpoint_path: /app/data/checkpoint.json

@@ -1,15 +1,20 @@
-# Sample Deployment for the Go engine (mirrors k8s/bsc-realtime-ingestion-prod).
-# Image: built from Dockerfile.go (`docker build -f Dockerfile.go -t <registry>/rpcstream-go:latest .`).
+# Minimal sample Deployment for the Go engine. For the full example (Ethereum,
+# Parquet S3 sink, PVC, secrets, and probes) see k8s/realtime-ingestion-kafka/ and k8s/batch-ingestion-s3/.
+# Image: built from the repository root Dockerfile (static Go binary on distroless):
+#   docker build -t rpcstream:latest .
 # Secrets (Kafka SASL, S3, Databricks, Schema Registry) come from env vars
-# referencing mounted secrets — never baked into the image.
+# referencing Kubernetes secrets -- never baked into the image.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: rpcstream-go
+  namespace: ingestion
   labels:
     app: rpcstream-go
 spec:
   replicas: 1 # single-writer per pipeline; scale by sharding pipelines, not replicas
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: rpcstream-go
@@ -18,27 +23,32 @@ spec:
       labels:
         app: rpcstream-go
     spec:
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 300 # allow final flush + atomic publish + checkpoint
       containers:
         - name: rpcstream
-          image: <registry>/rpcstream-go:latest
-          args: ["run"]
+          image: rpcstream:latest
+          imagePullPolicy: IfNotPresent
+          args: ["run", "--from", "checkpoint"]
           ports:
-            - containerPort: 8080
+            - name: health
+              containerPort: 8080
           env:
-            - name: ERPC_BASE_URL
-              value: "http://erpc-service.erpc.svc:4000/main/evm/56"
-            - name: SINK_TYPE
-              value: "kafka"
-            - name: KAFKA_BOOTSTRAP_SERVERS
-              value: "kafka.kafka.svc:9092"
+            - name: PIPELINE_CONFIG
+              value: /app/pipeline.yaml
+            - name: CHAIN_PROFILES_PATH
+              value: /app/chain_profiles.yaml
             - name: HEALTH_PORT
               value: "8080"
+            # Base eRPC URL only; rpcstream appends /<project>/<chain_type>/<chain_id>.
+            - name: ERPC_BASE_URL
+              value: "http://erpc-service.erpc.svc:4000"
           livenessProbe:
-            httpGet: { path: /healthz, port: 8080 }
+            httpGet: { path: /healthz, port: health }
             initialDelaySeconds: 15
             periodSeconds: 20
           readinessProbe:
-            httpGet: { path: /readyz, port: 8080 }
+            httpGet: { path: /readyz, port: health }
             initialDelaySeconds: 5
             periodSeconds: 10
           resources:
@@ -48,6 +58,9 @@ spec:
             - name: config
               mountPath: /app/pipeline.yaml
               subPath: pipeline.yaml
+              readOnly: true
+            # For parquet_s3/databricks sinks, mount a PVC at /app/data so the
+            # local checkpoint, journal, and local staging survive restarts.
       volumes:
         - name: config
           configMap:

@@ -143,6 +143,9 @@ func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.Pipel
 	}
 	w.wm = watermark.NewManager(id, w.resume, rt.Checkpoint.MaxGapAgeSec, rt.Checkpoint.MaxGapCount,
 		rt.Checkpoint.MaxPendingCompleted, rt.Checkpoint.StatePersistWindow)
+	if wmSink, ok := snk.(interface{ SetWatermarkSource(func() *int64) }); ok {
+		wmSink.SetWatermarkSource(w.wm.Cursor)
+	}
 	// ---- watermark_state bootstrap (kafka only) ----
 	if w.kstate != nil {
 		dloadCtx, dlcancel := context.WithTimeout(ctx, 120*time.Second)
@@ -208,7 +211,7 @@ func runCmd() *cobra.Command {
 			}
 			if fromFlag != "" {
 				// Explicit --from overrides pipeline.yaml `from:`.
-				// checkpoint = resume from commit_watermark (断点续传),
+				// checkpoint = resume from commit_watermark (resume from saved checkpoint),
 				// chainhead = ignore history, start at current head.
 				rt.StartCursor = fromFlag
 				if rt.EndCursor == nil {
@@ -254,12 +257,9 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	if w.kafka != nil {
 		go kafkaMaintenance(ctx, rt, w, log)
 	}
-	// Storage maintenance: periodic SendCheckpoint (flush objects first, then
-	// advance the file past persisted data). Cadence follows the object flush
-	// interval so one tick covers objects + file + mirror.
-	if w.store != nil {
-		go storageMaintenance(ctx, rt, w, log)
-	}
+	// Storage micro-batch flushing is owned by the sink itself (interval +
+	// size triggers + flush_on_shutdown). The old per-second checkpoint loop
+	// flushed every block and produced tiny files; do not start it here.
 	tr := tracker.New(sched, time.Duration(rt.Tracker.PollInterval*float64(time.Second)))
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -270,14 +270,24 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 		"start", fmt.Sprintf("%v", rt.StartCursor), "resume", resumeVal(w.resume))
 	stats := w.runner.RunRealtime(ctx, src)
 	cur := w.wm.Cursor()
+	if ctx.Err() != nil {
+		log.Info("shutdown.signal", "reason", ctx.Err().Error(), "stage", "stopped_accepting_new_cursors")
+	}
 	log.Info("realtime.stopped",
 		"processed", stats.Processed, "failed", stats.Failed, "rows", stats.Rows,
 		"watermark", resumeVal(cur))
-	// Final flush on shutdown (storage tail + kafka checkpoint row).
-	fctx, fcancel := context.WithTimeout(context.Background(), 60*time.Second)
-	_ = w.runner.FlushCheckpoint(fctx, rt.Topics.Checkpoint, "running")
+	// Final flush on shutdown (storage tail + atomic publish + checkpoint row).
+	log.Info("shutdown.flush_start", "watermark", resumeVal(cur))
+	fctx, fcancel := context.WithTimeout(context.Background(), 180*time.Second)
+	if err := w.runner.FlushCheckpoint(fctx, rt.Topics.Checkpoint, "running"); err != nil {
+		log.Warn("realtime.checkpoint_flush_failed", "error", err.Error())
+	}
 	fcancel()
-	w.runner.Close()
+	if err := w.runner.Close(); err != nil {
+		log.Warn("realtime.shutdown_flush_failed", "error", err.Error())
+		return err
+	}
+	log.Info("shutdown.complete", "watermark", resumeVal(w.wm.Cursor()))
 	return nil
 }
 
@@ -439,24 +449,39 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, _ *rpc.Sche
 	if cur != nil {
 		curVal = *cur
 	}
+	interrupted := ctx.Err() != nil
 	log.Info("backfill.done",
 		"processed", stats.Processed, "failed", stats.Failed, "rows", stats.Rows,
-		"took_ms", stats.Took.Milliseconds(), "watermark", curVal)
+		"took_ms", stats.Took.Milliseconds(), "watermark", curVal, "interrupted", interrupted)
+	if interrupted {
+		log.Info("shutdown.signal", "reason", ctx.Err().Error(), "stage", "stopped_accepting_new_cursors")
+	}
+	// Final durability boundary: always flush buffered rows/checkpoint and
+	// close the sink even when SIGTERM/SIGINT interrupted the range.
+	log.Info("shutdown.flush_start", "watermark", curVal)
+	status := "completed"
+	if interrupted {
+		status = "running"
+	}
+	fctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	if err := r.FlushCheckpoint(fctx, rt.Topics.Checkpoint, status); err != nil {
+		_ = r.Close()
+		return fmt.Errorf("final checkpoint flush: %w", err)
+	}
+	if err := r.Close(); err != nil {
+		return fmt.Errorf("shutdown flush: %w", err)
+	}
+	log.Info("shutdown.complete", "watermark", curVal, "interrupted", interrupted)
+	if interrupted {
+		return nil
+	}
 	if stats.Failed > 0 {
 		return fmt.Errorf("backfill completed with %d failed cursors (watermark=%d)", stats.Failed, curVal)
 	}
 	if os.Getenv("RPCSTREAM_STRICT_WATERMARK") != "" && curVal != *rt.EndCursor {
 		return fmt.Errorf("watermark %d != end %d", curVal, *rt.EndCursor)
 	}
-	// Final durability boundary: storage sinks flush remaining buffers,
-	// kafka persists the completed checkpoint (mirror mark_completed_run).
-	fctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	if err := r.FlushCheckpoint(fctx, rt.Topics.Checkpoint, "completed"); err != nil {
-		r.Close()
-		return fmt.Errorf("final checkpoint flush: %w", err)
-	}
-	r.Close()
 	return nil
 }
 
@@ -465,47 +490,6 @@ func resumeVal(v *int64) any {
 		return nil
 	}
 	return *v
-}
-
-// storageMaintenance persists the contiguous watermark via the storage sink
-// (flush-then-file, mirror included), mirroring Python's WatermarkManager
-// flush loop: it ticks at checkpoint.flush_interval_ms (100ms) and only acts
-// when the watermark has advanced since the last tick. That makes each
-// completed block flush its parquet + checkpoint within ~1s — the same
-// per-block upload cadence as Python's send_checkpoint (which flushes data
-// before writing the checkpoint file). The sink's flush_interval_sec is only
-// a fallback for idle periods and the storage Sink's row cap bounds memory.
-func storageMaintenance(ctx context.Context, rt *config.RuntimeConfig, w *wired, log logIface) {
-	// Tick often enough to catch every block, but at least 1s to avoid
-	// hammering remote sinks with sub-second PUTs.
-	interval := time.Duration(rt.Checkpoint.FlushIntervalMs) * time.Millisecond
-	if interval <= 0 {
-		interval = 100 * time.Millisecond
-	}
-	if interval < time.Second {
-		interval = time.Second
-	}
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	var lastCursor int64 = -1
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			cur := w.wm.Cursor()
-			if cur == nil || *cur == lastCursor {
-				continue // no progress since last flush
-			}
-			lastCursor = *cur
-			cctx, cancel := context.WithTimeout(ctx, 120*time.Second)
-			err := w.runner.FlushCheckpoint(cctx, rt.Topics.Checkpoint, "running")
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				log.Warn("storage.checkpoint_failed", "error", err.Error())
-			}
-		}
-	}
 }
 
 func nowMs() int64 { return time.Now().UnixMilli() }

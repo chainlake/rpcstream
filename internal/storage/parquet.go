@@ -1,10 +1,11 @@
 // Package storage implements the object-store sinks (parquet_s3, databricks).
 //
 // Mirrors rpcstream/sinks/storage/parquet_writer.py + databricks_writer.py:
-//   - rows buffered per entity, flushed as one Parquet object per flush under
-//     hive keys {prefix}/chain=<slug>/entity=<e>/event_date=<date>/part-<first>-<last>.parquet
-//   - filenames carry the cursor range so reruns overwrite the same object
-//     (idempotent; downstream bronze dedupes on (block_number, id))
+//   - rows buffered per entity, flushed as Parquet+Snappy objects under hive
+//     keys {prefix}/chain=<slug>/entity=<e>/event_date=<date>/part-<first>-<last>.parquet
+//   - filenames carry the zero-padded cursor range as a deterministic ID so
+//     rerunning the same backfill range overwrites the same objects
+//   - staged temp objects are promoted atomically to the final key
 //   - delivery futures resolve on FLUSH (not enqueue): the watermark can only
 //     advance past persisted objects (mirror "durability enforced at checkpoint time")
 //   - checkpoint file advances on flush; mirrored to S3 _checkpoint/ or volume _checkpoint/
@@ -51,15 +52,16 @@ func schemaFor(entity string) (*parquet.Schema, []kafka.Field, error) {
 	return parquet.NewSchema("rpcstream_"+entity, group), e.Fields, nil
 }
 
-// EncodeRows encodes rows to Parquet bytes. Missing/extra keys are tolerated
-// (null / dropped) — same posture as the Avro coercion in internal/kafka.
+// EncodeRows encodes rows to Parquet + Snappy bytes. Missing/extra keys are
+// tolerated (null / dropped) — same posture as the Avro coercion in
+// internal/kafka.
 func EncodeRows(entity string, rows []map[string]any) ([]byte, error) {
 	schema, fields, err := schemaFor(entity)
 	if err != nil {
 		return nil, err
 	}
 	buf := new(bytes.Buffer)
-	w := parquet.NewWriter(buf, schema)
+	w := parquet.NewWriter(buf, schema, parquet.Compression(&parquet.Snappy))
 	prows := make([]parquet.Row, 0, len(rows))
 	for _, row := range rows {
 		prows = append(prows, toParquetRow(schema, fields, row))

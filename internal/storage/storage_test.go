@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/format"
 
 	"github.com/chainlake/rpcstream/internal/checkpoint"
 )
@@ -62,6 +63,32 @@ func TestParquetRoundtrip(t *testing.T) {
 	}
 	if counts["0xa"] != 1 || counts["0xb"] != 1 {
 		t.Fatalf("repeated topics lost: %v", counts)
+	}
+}
+
+func TestParquetUsesSnappyCompression(t *testing.T) {
+	rows := []map[string]any{
+		{"type": "block", "number": int64(1), "block_number": int64(1), "hash": "0xabc",
+			"id": "block_1", "block_timestamp": int64(1700000000), "ingest_timestamp": int64(1700000001)},
+	}
+	raw, err := EncodeRows("block", rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := parquet.OpenFile(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := f.Metadata()
+	if len(md.RowGroups) == 0 {
+		t.Fatal("no row groups")
+	}
+	for _, rg := range md.RowGroups {
+		for _, col := range rg.Columns {
+			if col.MetaData.Codec != format.Snappy {
+				t.Fatalf("column codec = %v, want SNAPPY", col.MetaData.Codec)
+			}
+		}
 	}
 }
 

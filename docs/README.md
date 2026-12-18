@@ -77,6 +77,9 @@ Semantics:
   Adaptive RPC concurrency and scheduler design
 - [pipeline.md](pipeline.md)
   Pipeline config and EVM entity model
+- [parquet_microbatch.md](parquet_microbatch.md)
+  Parquet S3 / Databricks Volume micro-batch design, crash-recovery commit
+  protocol, failure matrix, and Docker E2E testing
 
 ## Kafka and Recovery
 

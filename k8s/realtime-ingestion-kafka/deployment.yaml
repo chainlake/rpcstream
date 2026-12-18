@@ -1,0 +1,118 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: realtime-ingestion-kafka
+  namespace: ingestion
+  labels:
+    app: realtime-ingestion-kafka
+    chain: ethereum
+spec:
+  # Single writer per pipeline (checkpoint/watermark continuity). Scale by
+  # sharding chains/entities, not by increasing replicas.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: realtime-ingestion-kafka
+      chain: ethereum
+  template:
+    metadata:
+      labels:
+        app: realtime-ingestion-kafka
+        chain: ethereum
+    spec:
+      restartPolicy: Always
+      # Allow SIGTERM to stop new cursors, flush the final Kafka checkpoint
+      # rows, and exit before Kubernetes sends SIGKILL.
+      terminationGracePeriodSeconds: 300
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+      containers:
+        - name: rpcstream
+          # Built from the repository root Dockerfile (Go binary on distroless):
+          #   docker build -t rpcstream:latest .
+          image: rpcstream:latest
+          imagePullPolicy: IfNotPresent
+          args: ["run", "--from", "checkpoint"]
+          ports:
+            - name: health
+              containerPort: 8080
+          env:
+            - name: PIPELINE_CONFIG
+              value: /config/pipeline.yaml
+            - name: CHAIN_PROFILES_PATH
+              value: /app/chain_profiles.yaml
+            - name: HEALTH_PORT
+              value: "8080"
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: KAFKA_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-credentials
+                  key: KAFKA_USERNAME
+            - name: KAFKA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-credentials
+                  key: KAFKA_PASSWORD
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-credentials
+                  key: KAFKA_BOOTSTRAP_SERVERS
+            - name: KAFKA_SCHEMA_REGISTRY
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-credentials
+                  key: KAFKA_SCHEMA_REGISTRY
+            - name: KAFKA_CA_PATH
+              value: /etc/ssl/certs/ca.pem
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "1Gi"
+          volumeMounts:
+            - name: config-volume
+              mountPath: /config
+              readOnly: true
+            - name: kafka-ca-volume
+              mountPath: /etc/ssl/certs/ca.pem
+              subPath: ca.pem
+              readOnly: true
+      volumes:
+        - name: config-volume
+          configMap:
+            name: realtime-ingestion-kafka
+        - name: kafka-ca-volume
+          secret:
+            secretName: kafka-ca-secret

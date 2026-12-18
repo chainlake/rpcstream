@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -27,6 +28,23 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 		// Uptime Kuma push monitor heartbeat (fire-and-forget after flush).
 		KumaPushURL: strings.TrimSpace(os.Getenv("KUMA_PUSH_URL")),
 	}
+	flush := rt.Flush
+	if flush.IntervalSeconds <= 0 && cfg != nil {
+		flush = cfg.EffectiveFlush(rt.SinkType)
+	}
+	flushSet := true
+	if flush.FlushOnShutdown != nil {
+		flushSet = *flush.FlushOnShutdown
+	}
+	scfg.FlushInterval = time.Duration(flush.IntervalSeconds * float64(time.Second))
+	scfg.TargetFileBytes = int64(flush.TargetFileSizeMB * 1024 * 1024)
+	scfg.MaxFileBytes = int64(flush.MaxFileSizeMB * 1024 * 1024)
+	scfg.MaxBufferRecords = flush.MaxBufferRecords
+	scfg.MaxTotalRows = flush.MaxBufferRecords
+	scfg.FlushMaxRows = flush.MaxRows
+	scfg.FlushMaxBlock = flush.MaxBlocks
+	scfg.FlushOnShutdown = flushSet
+	scfg.FlushOnShutdownSet = true
 	if rt.SinkType == "parquet_s3" {
 		c := cfg.S3
 		endpoint := firstEnv("S3_ENDPOINT", c.Endpoint)
@@ -41,13 +59,17 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 		if err != nil {
 			return nil, err
 		}
+		if store != nil && store.Path() != "" {
+			up.SetStagingDir(filepath.Join(filepath.Dir(store.Path()), "staging"))
+		}
 		scfg.Uploader = up
 		scfg.Prefix = c.Prefix
-		scfg.FlushMaxRows = c.FlushMaxRows
-		scfg.FlushMaxBlock = int64(c.FlushMaxBlocks)
-		scfg.FlushInterval = time.Duration(c.FlushIntervalSec * float64(time.Second))
 		scfg.Checkpoint = store
-		scfg.CheckpointKey = strings.Trim(c.Prefix, "/") + "/_checkpoint/checkpoint.json"
+		if pfx := strings.Trim(c.Prefix, "/"); pfx != "" {
+			scfg.CheckpointKey = pfx + "/_checkpoint/checkpoint.json"
+		} else {
+			scfg.CheckpointKey = "_checkpoint/checkpoint.json"
+		}
 	} else {
 		c := cfg.Databricks
 		host := firstEnv(c.HostEnv, c.Host)
@@ -62,11 +84,13 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 			host = "https://" + host
 		}
 		up := storage.NewDatabricksUploader(host, token, c.Catalog, c.Schema, c.Volume, c.Prefix)
+		if store != nil && store.Path() != "" {
+			up.SetStagingDir(filepath.Join(filepath.Dir(store.Path()), "staging"))
+		}
 		scfg.Uploader = up
-		scfg.Prefix = c.Prefix
-		scfg.FlushMaxRows = c.FlushMaxRows
-		scfg.FlushMaxBlock = int64(c.FlushMaxBlocks)
-		scfg.FlushInterval = time.Duration(c.FlushIntervalSec * float64(time.Second))
+		// The uploader's baseDir already contains databricks.prefix; keep the
+		// object key relative so the prefix is not applied twice.
+		scfg.Prefix = ""
 		scfg.Checkpoint = store
 		scfg.CheckpointKey = "_checkpoint/checkpoint.json"
 	}

@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,11 +30,85 @@ type Uploader interface {
 	Put(ctx context.Context, key string, body []byte) error
 }
 
+// AtomicUploader is the optional staging/commit surface. Real object stores
+// implement it so a batch is first written to a hidden staging key and then
+// promoted to its final hive key. Uploaders without it fall back to a single
+// direct Put (which is itself atomic on S3/Volumes).
+type AtomicUploader interface {
+	Stage(ctx context.Context, key string, body []byte) error
+	Commit(ctx context.Context, tempKey, finalKey string, body []byte) error
+	// CommitStaged promotes an already-uploaded staging object without
+	// needing the original bytes in memory (used by crash recovery).
+	CommitStaged(ctx context.Context, tempKey, finalKey string) error
+	Abort(ctx context.Context, key string) error
+}
+
+// ObjectExister is used by crash recovery to check whether a final object is
+// already durable. Optional.
+type ObjectExister interface {
+	Stat(ctx context.Context, key string) (bool, int64, error)
+}
+
+// ObjectReader lets crash recovery compare an already-present final object
+// against the checksum recorded in the journal (e.g. a stale object from an
+// older reorg must not be mistaken for the new batch). Optional.
+type ObjectReader interface {
+	Get(ctx context.Context, key string) ([]byte, error)
+}
+
+func isStagingKey(key string) bool {
+	k := "/" + strings.TrimLeft(key, "/")
+	return strings.Contains(k, "/_staging/")
+}
+
+func localStagingPath(root, key string) string {
+	return filepath.Join(root, filepath.FromSlash(strings.TrimLeft(key, "/")))
+}
+
+func writeLocalStagingFile(path string, body []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(body); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func removeLocalStagingFile(path string) error {
+	_ = os.Remove(path + ".tmp")
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 // S3Uploader writes to S3-compatible storage (MinIO/SeaweedFS/real S3).
 // Mirrors ParquetS3Sink endpoint/bucket/prefix + static credentials.
 type S3Uploader struct {
-	client *s3.Client
-	bucket string
+	client     *s3.Client
+	bucket     string
+	stagingDir string
 }
 
 func NewS3Uploader(ctx context.Context, endpoint, bucket, region, accessKey, secretKey string, useSSL bool) (*S3Uploader, error) {
@@ -52,7 +129,11 @@ func NewS3Uploader(ctx context.Context, endpoint, bucket, region, accessKey, sec
 		}
 		o.UsePathStyle = true // required by MinIO / SeaweedFS / RustFS
 	})
-	u := &S3Uploader{client: client, bucket: bucket}
+	u := &S3Uploader{
+		client:     client,
+		bucket:     bucket,
+		stagingDir: filepath.Join(os.TempDir(), "rpcstream-s3-staging"),
+	}
 	// Auto-create the bucket on first use (mirror Python parquet writer).
 	if _, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)}); err != nil {
 		if _, cerr := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)}); cerr != nil {
@@ -63,6 +144,10 @@ func NewS3Uploader(ctx context.Context, endpoint, bucket, region, accessKey, sec
 }
 
 func (u *S3Uploader) Put(ctx context.Context, key string, body []byte) error {
+	return u.put(ctx, key, body)
+}
+
+func (u *S3Uploader) put(ctx context.Context, key string, body []byte) error {
 	_, err := u.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(u.bucket),
 		Key:    aws.String(key),
@@ -74,13 +159,118 @@ func (u *S3Uploader) Put(ctx context.Context, key string, body []byte) error {
 	return nil
 }
 
+// SetStagingDir overrides the local directory used for temporary Parquet files
+// before their final atomic upload to S3.
+func (u *S3Uploader) SetStagingDir(dir string) {
+	if strings.TrimSpace(dir) != "" {
+		u.stagingDir = dir
+	}
+}
+
+// StagingPath returns the local path for a staging/temp key.
+func (u *S3Uploader) StagingPath(key string) string {
+	return localStagingPath(u.stagingDir, key)
+}
+
+// Stage writes a temporary Parquet file to local disk. Nothing is uploaded to
+// S3 until all temporary files in the batch are complete.
+func (u *S3Uploader) Stage(_ context.Context, key string, body []byte) error {
+	if err := writeLocalStagingFile(u.StagingPath(key), body); err != nil {
+		return fmt.Errorf("s3 stage %s: %w", key, err)
+	}
+	return nil
+}
+
+// Commit atomically publishes the complete object to its final S3 key with a
+// single PutObject (readers see either the old or the complete new object)
+// and then deletes the local temp file.
+func (u *S3Uploader) Commit(ctx context.Context, tempKey, finalKey string, body []byte) error {
+	if body == nil {
+		return u.CommitStaged(ctx, tempKey, finalKey)
+	}
+	if err := u.put(ctx, finalKey, body); err != nil {
+		return fmt.Errorf("s3 commit %s -> %s: %w", tempKey, finalKey, err)
+	}
+	_ = u.Abort(ctx, tempKey)
+	return nil
+}
+
+// CommitStaged reads the locally staged file and atomically PUTs it to the
+// final S3 key, then removes the local temp file.
+func (u *S3Uploader) CommitStaged(ctx context.Context, tempKey, finalKey string) error {
+	body, err := os.ReadFile(u.StagingPath(tempKey))
+	if err != nil {
+		return fmt.Errorf("s3 commit %s -> %s: %w", tempKey, finalKey, err)
+	}
+	if err := u.put(ctx, finalKey, body); err != nil {
+		return fmt.Errorf("s3 commit %s -> %s: %w", tempKey, finalKey, err)
+	}
+	_ = u.Abort(ctx, tempKey)
+	return nil
+}
+
+func (u *S3Uploader) Abort(_ context.Context, key string) error {
+	if err := removeLocalStagingFile(u.StagingPath(key)); err != nil {
+		return fmt.Errorf("s3 abort %s: %w", key, err)
+	}
+	return nil
+}
+
+func (u *S3Uploader) Stat(ctx context.Context, key string) (bool, int64, error) {
+	if isStagingKey(key) {
+		info, err := os.Stat(u.StagingPath(key))
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false, 0, nil
+			}
+			return false, 0, err
+		}
+		return true, info.Size(), nil
+	}
+	out, err := u.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(u.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		// HeadObject returns a generic 404; treat a missing key as absent.
+		if strings.Contains(strings.ToLower(err.Error()), "not found") ||
+			strings.Contains(err.Error(), "StatusCode: 404") ||
+			strings.Contains(err.Error(), "404") {
+			return false, 0, nil
+		}
+		return false, 0, err
+	}
+	var n int64
+	if out.ContentLength != nil {
+		n = *out.ContentLength
+	}
+	return true, n, nil
+}
+
+func (u *S3Uploader) Get(ctx context.Context, key string) ([]byte, error) {
+	out, err := u.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(u.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("s3 get %s: %w", key, err)
+	}
+	defer out.Body.Close()
+	body, err := io.ReadAll(out.Body)
+	if err != nil {
+		return nil, fmt.Errorf("s3 read %s: %w", key, err)
+	}
+	return body, nil
+}
+
 // DatabricksUploader writes Parquet objects via the Files API to
 // /Volumes/<catalog>/<schema>/<volume>/... (mirror databricks_writer.py).
 type DatabricksUploader struct {
-	http    *http.Client
-	host    string
-	token   string
-	baseDir string // /Volumes/<catalog>/<schema>/<volume>[/prefix]
+	http       *http.Client
+	host       string
+	token      string
+	baseDir    string // /Volumes/<catalog>/<schema>/<volume>[/prefix]
+	stagingDir string // local directory for temporary Parquet files
 }
 
 func NewDatabricksUploader(host, token, catalog, schema, volume, prefix string) *DatabricksUploader {
@@ -89,11 +279,24 @@ func NewDatabricksUploader(host, token, catalog, schema, volume, prefix string) 
 		base += "/" + strings.Trim(prefix, "/")
 	}
 	return &DatabricksUploader{
-		http:    &http.Client{Timeout: 600 * time.Second},
-		host:    strings.TrimRight(host, "/"),
-		token:   token,
-		baseDir: base,
+		http:       &http.Client{Timeout: 600 * time.Second},
+		host:       strings.TrimRight(host, "/"),
+		token:      token,
+		baseDir:    base,
+		stagingDir: filepath.Join(os.TempDir(), "rpcstream-databricks-staging"),
 	}
+}
+
+// SetStagingDir overrides the local directory used for temporary Parquet files
+// before the final atomic upload to the Databricks Volume.
+func (u *DatabricksUploader) SetStagingDir(dir string) {
+	if strings.TrimSpace(dir) != "" {
+		u.stagingDir = dir
+	}
+}
+
+func (u *DatabricksUploader) localStagingPath(key string) string {
+	return localStagingPath(u.stagingDir, key)
 }
 
 func (u *DatabricksUploader) objectPath(key string) string {
@@ -123,6 +326,126 @@ func (u *DatabricksUploader) Put(ctx context.Context, key string, body []byte) e
 		return fmt.Errorf("databricks put %s: status %d", key, resp.StatusCode)
 	}
 	return nil
+}
+
+// Stage writes the temporary Parquet file to local disk (on the persistent
+// checkpoint volume), NOT into the Databricks Volume. Unity Catalog Volumes
+// expose no rename Files API, so Commit performs one atomic PUT to the final
+// path from the staged bytes, then deletes the local temp file. Readers only
+// ever see the complete final object (or the previous version).
+func (u *DatabricksUploader) Stage(_ context.Context, key string, body []byte) error {
+	if err := writeLocalStagingFile(u.localStagingPath(key), body); err != nil {
+		return fmt.Errorf("databricks stage %s: %w", key, err)
+	}
+	return nil
+}
+
+func (u *DatabricksUploader) Commit(ctx context.Context, tempKey, finalKey string, body []byte) error {
+	if body == nil {
+		return u.CommitStaged(ctx, tempKey, finalKey)
+	}
+	if err := u.Put(ctx, finalKey, body); err != nil {
+		return fmt.Errorf("databricks commit %s -> %s: %w", tempKey, finalKey, err)
+	}
+	_ = u.Abort(ctx, tempKey)
+	return nil
+}
+
+// CommitStaged reads the locally staged file and atomically PUTs it to the
+// final path, then removes the local temp file.
+func (u *DatabricksUploader) CommitStaged(ctx context.Context, tempKey, finalKey string) error {
+	body, err := os.ReadFile(u.localStagingPath(tempKey))
+	if err != nil {
+		return fmt.Errorf("databricks commit %s -> %s: %w", tempKey, finalKey, err)
+	}
+	if err := u.Put(ctx, finalKey, body); err != nil {
+		return fmt.Errorf("databricks commit %s -> %s: %w", tempKey, finalKey, err)
+	}
+	_ = u.Abort(ctx, tempKey)
+	return nil
+}
+
+func (u *DatabricksUploader) Get(ctx context.Context, key string) ([]byte, error) {
+	endpoint := u.host + "/api/2.0/fs/files/" + u.objectPath(key)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+u.token)
+	resp, err := u.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("databricks get %s: %w", key, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("databricks get %s: status %d", key, resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("databricks read %s: %w", key, err)
+	}
+	return body, nil
+}
+
+// Abort removes the local staging file/temp file.
+func (u *DatabricksUploader) Abort(_ context.Context, key string) error {
+	if err := removeLocalStagingFile(u.localStagingPath(key)); err != nil {
+		return fmt.Errorf("databricks abort %s: %w", key, err)
+	}
+	return nil
+}
+
+func (u *DatabricksUploader) Stat(ctx context.Context, key string) (bool, int64, error) {
+	if isStagingKey(key) {
+		info, err := os.Stat(u.localStagingPath(key))
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false, 0, nil
+			}
+			return false, 0, err
+		}
+		return true, info.Size(), nil
+	}
+	endpoint := u.host + "/api/2.0/fs/files/" + u.objectPath(key)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
+	if err != nil {
+		return false, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+u.token)
+	resp, err := u.http.Do(req)
+	if err != nil {
+		return false, 0, fmt.Errorf("databricks head %s: %w", key, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return false, 0, nil
+	}
+	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		// Some Files API deployments do not implement HEAD; fall back to GET.
+		resp.Body.Close()
+		gre, gerr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if gerr != nil {
+			return false, 0, gerr
+		}
+		gre.Header.Set("Authorization", "Bearer "+u.token)
+		gresp, gerr := u.http.Do(gre)
+		if gerr != nil {
+			return false, 0, fmt.Errorf("databricks get %s: %w", key, gerr)
+		}
+		defer gresp.Body.Close()
+		if gresp.StatusCode == http.StatusNotFound {
+			return false, 0, nil
+		}
+		if gresp.StatusCode < 200 || gresp.StatusCode >= 300 {
+			return false, 0, fmt.Errorf("databricks get %s: status %d", key, gresp.StatusCode)
+		}
+		n, _ := io.Copy(io.Discard, gresp.Body)
+		return true, n, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, 0, fmt.Errorf("databricks head %s: status %d", key, resp.StatusCode)
+	}
+	return true, resp.ContentLength, nil
 }
 
 // pendingFuture resolves when its rows are flushed to the object store.
@@ -176,11 +499,26 @@ type Sink struct {
 	kumaPushURL string
 	lastFlushTs time.Time
 	// totalBuffered is the sum of rows across all entity buffers; it bounds
-	// peak RSS independently of flush_interval_sec. A long flush interval
-	// (databricks: 600s) would otherwise accumulate ~50 blocks x 4 entities
-	// x ~1000 map rows (~400MB) before the timer fires.
+	// peak RSS independently of flush_interval_sec.
 	totalBuffered int
 	maxTotalRows  int
+	// Micro-batch policy extensions.
+	targetFileBytes  int64 // preferred Parquet file size / flush trigger
+	maxFileBytes     int64 // hard max per-file size cap
+	maxBufferRecords int
+	bufferedBytes    int64
+	flushOnShutdown  bool
+	journalPath      string
+	watermark        func() *int64
+	// flushMu serializes timer/size/shutdown flushes so two goroutines never
+	// submit the same buffer twice.
+	flushMu        sync.Mutex
+	pending        *flushBatch
+	lastCheckpoint int64
+	haveCheckpoint bool
+	// checkpointSaveHook is a test seam for injecting a checkpoint-write
+	// failure after all object commits succeeded.
+	checkpointSaveHook func(cursor int64) error
 }
 
 // Logger is the minimal interface for debug logging (mirrors internal/logger).
@@ -205,39 +543,94 @@ type SinkConfig struct {
 	CheckpointKey string
 	DLQTopic      string
 	Logger        Logger
-	// MaxTotalRows caps rows buffered across all entities (0 = default 50k).
+	// MaxTotalRows caps rows buffered across all entities.
 	MaxTotalRows int
+	// TargetFileBytes is the preferred Parquet file size (flush trigger and
+	// chunk target); MaxFileBytes is the hard per-file cap.
+	TargetFileBytes  int64
+	MaxFileBytes     int64
+	MaxBufferRecords int
+	// FlushOnShutdown flushes the tail on Close(). Default true; set
+	// FlushOnShutdownSet to explicitly choose false.
+	FlushOnShutdown    bool
+	FlushOnShutdownSet bool
+	// JournalPath is the local batch journal used for crash recovery. When
+	// empty it defaults to <checkpoint path>.journal.
+	JournalPath string
 	// KumaPushURL mirrors Python's KUMA_PUSH_URL (push monitor heartbeat).
 	KumaPushURL string
 }
 
 func NewSink(cfg SinkConfig) *Sink {
-	if cfg.FlushMaxRows <= 0 {
-		cfg.FlushMaxRows = 500_000
+	const defaultTargetBytes = int64(128 << 20)
+	const defaultMaxBytes = int64(512 << 20)
+	if cfg.TargetFileBytes <= 0 && cfg.MaxFileBytes <= 0 {
+		cfg.TargetFileBytes = defaultTargetBytes
+		cfg.MaxFileBytes = defaultMaxBytes
+	} else if cfg.TargetFileBytes <= 0 {
+		// Backward compatibility: callers that only set MaxFileBytes historically
+		// used it as both target and cap.
+		cfg.TargetFileBytes = cfg.MaxFileBytes
+	} else if cfg.MaxFileBytes <= 0 {
+		cfg.MaxFileBytes = defaultMaxBytes
+		if cfg.MaxFileBytes < cfg.TargetFileBytes {
+			cfg.MaxFileBytes = cfg.TargetFileBytes
+		}
 	}
-	// Hard cap on rows buffered across ALL entities, so memory stays bounded
-	// even when flush_interval_sec is long (databricks) and flush_max_rows is
-	// huge. Measured ~7.5KB per row (block logs_bloom, log data/topics) and
-	// parquet-go encode doubles it, so 8k rows ~= 120MB peak. A 600s flush
-	// interval would otherwise buffer ~60k rows (~450MB) before the timer.
+	if cfg.TargetFileBytes > cfg.MaxFileBytes {
+		cfg.TargetFileBytes = cfg.MaxFileBytes
+	}
 	maxTotal := cfg.MaxTotalRows
-	if maxTotal <= 0 {
-		maxTotal = 8_000
+	if maxTotal <= 0 && cfg.MaxBufferRecords > 0 {
+		maxTotal = cfg.MaxBufferRecords
 	}
-	return &Sink{
+	if maxTotal <= 0 {
+		// Safety memory bound; time/target-size are the primary triggers.
+		maxTotal = 1_000_000
+	}
+	if cfg.MaxBufferRecords <= 0 {
+		cfg.MaxBufferRecords = maxTotal
+	}
+	if !cfg.FlushOnShutdownSet {
+		cfg.FlushOnShutdown = true
+	}
+	journalPath := cfg.JournalPath
+	if journalPath == "" && cfg.Checkpoint != nil {
+		journalPath = cfg.Checkpoint.Path() + ".journal"
+	}
+	s := &Sink{
 		name: cfg.Name, uploader: cfg.Uploader, chainSlug: cfg.ChainSlug,
 		prefix: cfg.Prefix, buffers: map[string]*entityBuffer{},
 		flushMaxRows: cfg.FlushMaxRows, flushMaxBlock: cfg.FlushMaxBlock,
 		flushInterval: cfg.FlushInterval, checkpoint: cfg.Checkpoint,
 		checkpointID: cfg.CheckpointID, checkpointKey: cfg.CheckpointKey, dlqTopic: cfg.DLQTopic,
 		logger: cfg.Logger, maxTotalRows: maxTotal, kumaPushURL: strings.TrimSpace(cfg.KumaPushURL),
+		targetFileBytes: cfg.TargetFileBytes, maxFileBytes: cfg.MaxFileBytes,
+		maxBufferRecords: cfg.MaxBufferRecords,
+		flushOnShutdown:  cfg.FlushOnShutdown, journalPath: journalPath,
+		lastCheckpoint: -1,
 	}
+	if cfg.Checkpoint != nil {
+		if rec, err := cfg.Checkpoint.Load(cfg.CheckpointID); err == nil && rec != nil {
+			s.lastCheckpoint = rec.Cursor
+			s.haveCheckpoint = true
+		}
+	}
+	return s
 }
 
 func (s *Sink) Name() string { return s.name }
 
+// SetWatermarkSource wires the runner's contiguous commit watermark. Flush
+// snapshots this value as the checkpoint target: only rows at or below the
+// contiguous watermark are sent to a micro-batch.
+func (s *Sink) SetWatermarkSource(fn func() *int64) { s.watermark = fn }
+
 func (s *Sink) Start(ctx context.Context) error {
 	s.startOnce.Do(func() {
+		if err := s.recoverJournal(ctx); err != nil && s.logger != nil {
+			s.logger.Warn("storage.journal_recovery_failed", "error", err.Error())
+		}
 		if s.flushInterval > 0 {
 			go s.flushLoop(ctx)
 		}
@@ -245,12 +638,19 @@ func (s *Sink) Start(ctx context.Context) error {
 	return nil
 }
 
-func (s *Sink) Close() error { return nil }
+func (s *Sink) Close() error {
+	if !s.flushOnShutdown {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	return s.FlushAll(ctx)
+}
 
-// Send buffers rows; the future resolves when the rows are flushed.
-func (s *Sink) Send(_ context.Context, topic string, rows []map[string]any) (sink.Waiter, error) {
+// Send buffers rows; the future resolves when the rows are enqueued.
+func (s *Sink) Send(ctx context.Context, topic string, rows []map[string]any) (sink.Waiter, error) {
 	entity := topic // run.go passes topic maps; storage resolves entity below via SetTopics
-	return s.sendEntity(entity, rows)
+	return s.sendEntity(ctx, entity, rows)
 }
 
 // Topics maps topic->entity for Send(); set once at wiring.
@@ -262,7 +662,7 @@ func (s *Sink) SetSystemTopics(checkpointTopic, stateTopic string) {
 	s.stateTopic = stateTopic
 }
 
-func (s *Sink) sendEntity(topic string, rows []map[string]any) (sink.Waiter, error) {
+func (s *Sink) sendEntity(ctx context.Context, topic string, rows []map[string]any) (sink.Waiter, error) {
 	// Checkpoint/state topics are acked without storing (mirror Python:
 	// durable resume is driven by the checkpoint file; state is in-run only).
 	if topic == s.checkpointTopic || topic == s.stateTopic {
@@ -284,6 +684,7 @@ func (s *Sink) sendEntity(topic string, rows []map[string]any) (sink.Waiter, err
 		s.buffers[entity] = buf
 	}
 	added := 0
+	var addedBytes int64
 	for _, row := range rows {
 		if row == nil {
 			continue
@@ -302,122 +703,486 @@ func (s *Sink) sendEntity(topic string, rows []map[string]any) (sink.Waiter, err
 			}
 		}
 		buf.rows = append(buf.rows, row)
+		addedBytes += estimateRowBytes(row)
 		f.n++
 		added++
 	}
 	s.totalBuffered += added
-	total := s.totalBuffered
-	shouldFlush := len(buf.rows) >= s.flushMaxRows ||
-		(s.flushMaxBlock > 0 && buf.last-buf.first+1 >= s.flushMaxBlock) ||
-		(s.maxTotalRows > 0 && total >= s.maxTotalRows)
+	s.bufferedBytes += addedBytes
+	shouldFlush := s.shouldFlushLocked(buf)
 	s.mu.Unlock()
 	// Acknowledge enqueue immediately so the engine never blocks on flush
-	// (mirror Python send()). Durability is enforced at checkpoint time:
-	// SendCheckpoint flushes before advancing the file.
+	// (mirror Python send()). Durability is enforced at the micro-batch
+	// commit boundary (flush -> checkpoint).
 	close(f.done)
 	if shouldFlush {
-		_ = s.Flush(entity)
+		if err := s.FlushAll(ctx); err != nil && s.logger != nil {
+			s.logger.Warn("storage.size_flush_failed", "error", err.Error())
+		}
 	}
 	return f, nil
 }
 
-// SendCheckpoint flushes all buffered rows BEFORE writing the checkpoint
-// file, so the file only ever advances past persisted objects (mirror
-// send_checkpoint). The row carries the contiguous watermark cursor.
+func (s *Sink) shouldFlushLocked(buf *entityBuffer) bool {
+	// Primary size trigger: buffered data reached the target Parquet size.
+	if s.targetFileBytes > 0 && s.bufferedBytes >= s.targetFileBytes {
+		return true
+	}
+	// Optional safety/legacy triggers (disabled unless configured).
+	if s.maxBufferRecords > 0 && s.totalBuffered >= s.maxBufferRecords {
+		return true
+	}
+	if s.flushMaxRows > 0 && len(buf.rows) >= s.flushMaxRows {
+		return true
+	}
+	if s.flushMaxBlock > 0 && buf.last-buf.first+1 >= s.flushMaxBlock {
+		return true
+	}
+	return false
+}
+
+// SendCheckpoint flushes all buffered rows up to the checkpoint cursor and
+// then advances the file. It is also the explicit final-shutdown boundary.
 func (s *Sink) SendCheckpoint(ctx context.Context, _ string, row map[string]any) (sink.Waiter, error) {
 	f := &pendingFuture{done: make(chan struct{}), n: 1}
-	if err := s.FlushAll(ctx); err != nil {
-		f.err = err
-		close(f.done)
-		return f, nil
-	}
-	cursor, _ := row["cursor"].(int64)
-	if cursor == 0 {
-		if n, ok := row["cursor"].(int); ok {
-			cursor = int64(n)
-		}
-	}
-	if err := s.saveCheckpoint(cursor); err != nil {
-		f.err = err
-	}
+	cursor := cursorInt(row)
+	s.flushMu.Lock()
+	err := s.flushLocked(ctx, flushOptions{target: &cursor, forceCheckpoint: true})
+	s.flushMu.Unlock()
+	f.err = err
 	close(f.done)
 	return f, nil
 }
 
-// Flush encodes + uploads one entity buffer.
+// Flush encodes + uploads one entity buffer (no checkpoint advancement).
 func (s *Sink) Flush(entity string) error {
 	return s.FlushAll(context.Background(), entity)
 }
 
-// FlushAll uploads listed entities (or all when empty). It never touches the
-// checkpoint file: durability of the file is owned by SendCheckpoint, which
-// flushes first and then advances the file past persisted data only.
+// FlushAll performs one micro-batch commit for all entities (or the listed
+// subset). A full flush snapshots the contiguous watermark and advances the
+// checkpoint only after every Parquet object is durably committed.
 func (s *Sink) FlushAll(ctx context.Context, only ...string) error {
-	dlog("flushall-enter", "only", only)
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	return s.flushLocked(ctx, flushOptions{only: only})
+}
+
+type flushOptions struct {
+	only            []string
+	target          *int64
+	forceCheckpoint bool
+}
+
+// flushLocked is the single commit path. Callers must hold s.flushMu.
+func (s *Sink) flushLocked(ctx context.Context, opts flushOptions) error {
+	dlog("flushall-enter", "only", opts.only)
+	// First finish any batch that failed at an earlier step (upload or
+	// checkpoint). This prevents overlapping batches from being committed
+	// twice and lets recovery reuse already-staged objects.
+	if s.pending != nil {
+		if err := s.finishBatchLocked(ctx, s.pending); err != nil {
+			return err
+		}
+		s.pending = nil
+	}
+	// A journal not backed by an in-memory pending batch means a previous
+	// process (or a failed startup recovery) left an interrupted commit.
+	if s.pending == nil && s.journalPath != "" {
+		if _, err := os.Stat(s.journalPath); err == nil {
+			if err := s.recoverJournal(ctx); err != nil {
+				return err
+			}
+		}
+	}
+
+	hasTarget := false
+	var target int64
+	if opts.target != nil {
+		hasTarget = true
+		target = *opts.target
+	} else if len(opts.only) == 0 && s.watermark != nil {
+		if wm := s.watermark(); wm != nil {
+			hasTarget = true
+			target = *wm
+		}
+	}
+	// A partial entity flush intentionally takes every buffered row of that
+	// entity and never advances the checkpoint.
+	saveCP := hasTarget && len(opts.only) == 0
+	if opts.forceCheckpoint {
+		saveCP = true
+	}
+
 	s.mu.Lock()
-	entities := only
+	entities := opts.only
 	if len(entities) == 0 {
 		for e := range s.buffers {
 			entities = append(entities, e)
 		}
 	}
-	pending := map[string]*entityBuffer{}
+	sort.Strings(entities)
+	selected := map[string]*entityBuffer{}
 	for _, e := range entities {
-		if buf := s.buffers[e]; buf != nil && len(buf.rows) > 0 {
-			pending[e] = buf
-			s.totalBuffered -= len(buf.rows)
+		buf := s.buffers[e]
+		if buf == nil || len(buf.rows) == 0 {
+			continue
+		}
+		if !hasTarget || len(opts.only) > 0 {
+			selected[e] = buf
+			delete(s.buffers, e)
+			continue
+		}
+		var take, keep []map[string]any
+		for _, row := range buf.rows {
+			if cursorOf(row) <= target {
+				take = append(take, row)
+			} else {
+				keep = append(keep, row)
+			}
+		}
+		if len(take) > 0 {
+			nb := &entityBuffer{rows: take, since: buf.since}
+			nb.first, nb.last = rangeOfRows(take)
+			selected[e] = nb
+		}
+		if len(keep) > 0 {
+			buf.rows = keep
+			buf.first, buf.last = rangeOfRows(keep)
+			s.buffers[e] = buf
+		} else {
 			delete(s.buffers, e)
 		}
 	}
-	if s.totalBuffered < 0 {
-		s.totalBuffered = 0
-	}
+	s.recalcLocked()
 	s.mu.Unlock()
-	var firstErr error
-	var totalRows int
-	var firstCursor, lastCursor int64
-	var haveRange bool
-	for entity, buf := range pending {
-		dlog("flush-entity-start", "entity", entity, "rows", len(buf.rows), "range", fmt.Sprintf("%d-%d", buf.first, buf.last))
-		body, err := EncodeRows(entity, buf.rows)
-		if err != nil {
-			if s.logger != nil {
-				s.logger.Warn("storage.encode_failed", "entity", entity, "error", err.Error())
-			}
-			firstErr = err
+
+	if len(selected) == 0 {
+		if saveCP && hasTarget {
+			return s.saveCheckpoint(target)
+		}
+		return nil
+	}
+
+	batchID := newBatchID()
+	batch := &flushBatch{journal: batchJournal{
+		BatchID: batchID, TargetCursor: -1, CreatedAtMs: time.Now().UnixMilli(),
+	}}
+	if saveCP && hasTarget {
+		batch.journal.TargetCursor = target
+	}
+	for _, entity := range entities {
+		buf := selected[entity]
+		if buf == nil || len(buf.rows) == 0 {
 			continue
 		}
-		key := HiveKey(s.prefix, s.chainSlug, entity, buf.first, buf.last, buf.since)
-		dlog("flush-put-start", "entity", entity, "bytes", len(body))
-		if s.logger != nil {
-			s.logger.Debug("storage.flushing", "entity", entity, "key", key, "rows", len(buf.rows), "bytes", len(body))
+		for _, group := range groupByEventDate(buf.rows, buf.since) {
+			chunks, err := encodeChunks(entity, group.rows, s.targetFileBytes, s.maxFileBytes)
+			if err != nil {
+				if s.logger != nil {
+					s.logger.Warn("storage.encode_failed", "entity", entity, "error", err.Error())
+				}
+				// Put rows back so a transient encode/config error does not drop data.
+				s.requeueSelected(selected)
+				return err
+			}
+			since := group.eventTime
+			for i, chunk := range chunks {
+				key := HiveKey(s.prefix, s.chainSlug, entity, chunk.first, chunk.last, since)
+				if len(chunks) > 1 {
+					key = strings.TrimSuffix(key, ".parquet") + fmt.Sprintf("-p%03d.parquet", i)
+				}
+				obj := batchObject{
+					journalObject: journalObject{
+						Entity: entity, TempKey: stagingKey(s.prefix, batchID, key), FinalKey: key,
+						Rows: len(chunk.rows), First: chunk.first, Last: chunk.last,
+						SHA256: sha256Hex(chunk.body),
+					},
+					body: chunk.body,
+				}
+				batch.objects = append(batch.objects, obj)
+			}
 		}
-		if err := s.uploader.Put(ctx, key, body); err != nil {
+	}
+	if err := writeJournal(s.journalPath, batch.toJournal()); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("storage.journal_write_failed", "error", err.Error())
+		}
+		s.requeueSelected(selected)
+		return err
+	}
+	if err := s.finishBatchLocked(ctx, batch); err != nil {
+		s.pending = batch
+		return err
+	}
+	return nil
+}
+
+// requeue puts detached rows back at the front-ish of the entity buffer.
+func (s *Sink) requeue(entity string, buf *entityBuffer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.buffers[entity]
+	if cur == nil {
+		s.buffers[entity] = buf
+	} else {
+		cur.rows = append(buf.rows, cur.rows...)
+		cur.first, cur.last = rangeOfRows(cur.rows)
+	}
+	s.recalcLocked()
+}
+
+func (s *Sink) requeueSelected(selected map[string]*entityBuffer) {
+	for e, b := range selected {
+		if b != nil && len(b.rows) > 0 {
+			s.requeue(e, b)
+		}
+	}
+}
+
+func (s *Sink) recalcLocked() {
+	total := 0
+	var bytes int64
+	for _, buf := range s.buffers {
+		total += len(buf.rows)
+		for _, row := range buf.rows {
+			bytes += estimateRowBytes(row)
+		}
+	}
+	s.totalBuffered = total
+	s.bufferedBytes = bytes
+}
+
+// finishBatchLocked uploads/commits every object in batch, advances the
+// checkpoint (when requested), removes the journal, and resolves pending.
+//
+// Atomic uploaders follow a two-phase protocol: stage ALL objects under
+// _staging/<batch-id>/ first, then publish them atomically to their final
+// keys. A failure while staging therefore leaves no partial batch visible in
+// the final Hive partitions. Non-atomic uploaders fall back to direct Put.
+func (s *Sink) finishBatchLocked(ctx context.Context, batch *flushBatch) error {
+	au, isAtomic := s.uploader.(AtomicUploader)
+	if isAtomic {
+		// Phase 1: write all temporary objects first.
+		for i := range batch.objects {
+			obj := &batch.objects[i]
+			if obj.Committed {
+				continue
+			}
 			if s.logger != nil {
-				s.logger.Warn("storage.flush_failed", "entity", entity, "key", key, "error", err.Error())
+				s.logger.Debug("storage.staging", "entity", obj.Entity, "temp_key", obj.TempKey,
+					"rows", obj.Rows, "bytes", len(obj.body))
 			}
-			if firstErr == nil {
-				firstErr = err
+			if err := au.Stage(ctx, obj.TempKey, obj.body); err != nil {
+				if s.logger != nil {
+					s.logger.Warn("storage.flush_failed", "entity", obj.Entity, "key", obj.FinalKey, "stage", "true", "error", err.Error())
+				}
+				// Clean up any temporary objects from this attempt; journal is
+				// left on disk and pending retains bodies for retry/replay.
+				for j := range batch.objects {
+					if !batch.objects[j].Committed && batch.objects[j].TempKey != "" {
+						_ = au.Abort(ctx, batch.objects[j].TempKey)
+					}
+				}
+				_ = writeJournal(s.journalPath, batch.toJournal())
+				return err
 			}
+		}
+		// Phase 2: publish complete objects atomically to their final keys.
+		for i := range batch.objects {
+			obj := &batch.objects[i]
+			if obj.Committed {
+				continue
+			}
+			if err := au.Commit(ctx, obj.TempKey, obj.FinalKey, obj.body); err != nil {
+				if s.logger != nil {
+					s.logger.Warn("storage.flush_failed", "entity", obj.Entity, "key", obj.FinalKey, "error", err.Error())
+				}
+				_ = writeJournal(s.journalPath, batch.toJournal())
+				return err
+			}
+			obj.Committed = true
+			if werr := writeJournal(s.journalPath, batch.toJournal()); werr != nil && s.logger != nil {
+				s.logger.Warn("storage.journal_write_failed", "error", werr.Error())
+			}
+			if s.logger != nil {
+				s.logger.Debug("storage.flushed", "entity", obj.Entity, "key", obj.FinalKey,
+					"rows", obj.Rows, "bytes", len(obj.body))
+			}
+		}
+	} else {
+		for i := range batch.objects {
+			obj := &batch.objects[i]
+			if obj.Committed {
+				continue
+			}
+			if s.logger != nil {
+				s.logger.Debug("storage.flushing", "entity", obj.Entity, "key", obj.FinalKey,
+					"rows", obj.Rows, "bytes", len(obj.body))
+			}
+			if obj.body == nil {
+				_ = writeJournal(s.journalPath, batch.toJournal())
+				return fmt.Errorf("cannot recover %s without body or atomic uploader", obj.FinalKey)
+			}
+			if err := s.uploader.Put(ctx, obj.FinalKey, obj.body); err != nil {
+				if s.logger != nil {
+					s.logger.Warn("storage.flush_failed", "entity", obj.Entity, "key", obj.FinalKey, "error", err.Error())
+				}
+				_ = writeJournal(s.journalPath, batch.toJournal())
+				return err
+			}
+			obj.Committed = true
+			if werr := writeJournal(s.journalPath, batch.toJournal()); werr != nil && s.logger != nil {
+				s.logger.Warn("storage.journal_write_failed", "error", werr.Error())
+			}
+			if s.logger != nil {
+				s.logger.Debug("storage.flushed", "entity", obj.Entity, "key", obj.FinalKey,
+					"rows", obj.Rows, "bytes", len(obj.body))
+			}
+		}
+	}
+	if batch.journal.TargetCursor >= 0 {
+		if err := s.saveCheckpoint(batch.journal.TargetCursor); err != nil {
+			return err
+		}
+	}
+	removeJournal(s.journalPath)
+	s.pending = nil
+	var first, last int64
+	var total int
+	have := false
+	for _, obj := range batch.objects {
+		total += obj.Rows
+		if !have || obj.First < first {
+			first = obj.First
+		}
+		if !have || obj.Last > last {
+			last = obj.Last
+		}
+		have = true
+	}
+	if have {
+		s.pushKuma(first, last, total)
+	}
+	return nil
+}
+
+// recoverJournal replays an interrupted batch on startup (or before the next
+// flush if startup recovery hit a transient error).
+//
+// Recovery prefers the staged temp object: if it exists it is promoted,
+// overwriting any stale final object left by an earlier reorg. If the temp is
+// gone and the final exists with the exact SHA256 recorded in the journal, the
+// commit completed before the crash. If neither is true the batch never became
+// durable as a whole: the journal is discarded (and staging cleaned) without
+// advancing the checkpoint, so the source replays from the old checkpoint.
+func (s *Sink) recoverJournal(ctx context.Context) error {
+	j, err := loadJournal(s.journalPath)
+	if err != nil || j == nil {
+		return err
+	}
+	batch := &flushBatch{journal: *j}
+	for _, jo := range j.Objects {
+		batch.objects = append(batch.objects, batchObject{journalObject: jo})
+	}
+	ex, hasStat := s.uploader.(ObjectExister)
+	au, hasAtomic := s.uploader.(AtomicUploader)
+	rd, hasRead := s.uploader.(ObjectReader)
+	discard := func() error {
+		if hasAtomic {
+			for _, obj := range batch.objects {
+				if obj.TempKey != "" {
+					_ = au.Abort(ctx, obj.TempKey)
+				}
+			}
+		}
+		removeJournal(s.journalPath)
+		if s.logger != nil {
+			s.logger.Warn("storage.journal_discarded", "batch", j.BatchID, "objects", len(j.Objects))
+		}
+		return nil
+	}
+
+	// First pass: verify the WHOLE batch is recoverable before promoting any
+	// object. This prevents a crash during phase-1 staging from publishing a
+	// partial batch into final Hive partitions.
+	const (
+		actionSkip = iota
+		actionPromoteStaged
+		actionFinalVerified
+	)
+	actions := make([]int, len(batch.objects))
+	for i := range batch.objects {
+		obj := &batch.objects[i]
+		if obj.Committed {
+			actions[i] = actionSkip
 			continue
 		}
-		if s.logger != nil {
-			s.logger.Debug("storage.flushed", "entity", entity, "key", key, "rows", len(buf.rows), "bytes", len(body))
+		staged := false
+		if hasAtomic && hasStat {
+			ok, _, serr := ex.Stat(ctx, obj.TempKey)
+			if serr != nil {
+				return serr // transient: keep journal for retry
+			}
+			staged = ok
 		}
-		dlog("flush-entity-done", "entity", entity)
-		totalRows += len(buf.rows)
-		if !haveRange || buf.first < firstCursor {
-			firstCursor = buf.first
+		if hasAtomic && staged {
+			actions[i] = actionPromoteStaged
+			continue
 		}
-		if !haveRange || buf.last > lastCursor {
-			lastCursor = buf.last
+		finalExists := false
+		if hasStat {
+			ok, _, ferr := ex.Stat(ctx, obj.FinalKey)
+			if ferr != nil {
+				return ferr
+			}
+			finalExists = ok
 		}
-		haveRange = true
+		if finalExists {
+			verified := obj.SHA256 == ""
+			if hasRead && obj.SHA256 != "" {
+				body, gerr := rd.Get(ctx, obj.FinalKey)
+				if gerr != nil {
+					return gerr // transient: keep journal for retry
+				}
+				verified = sha256Hex(body) == obj.SHA256
+			}
+			if verified {
+				actions[i] = actionFinalVerified
+				continue
+			}
+		}
+		return discard()
 	}
-	if haveRange {
-		s.pushKuma(firstCursor, lastCursor, totalRows)
+
+	// Second pass: promote staged objects / mark verified finals, updating the
+	// journal after each object so a crash here resumes idempotently.
+	for i := range batch.objects {
+		obj := &batch.objects[i]
+		switch actions[i] {
+		case actionSkip:
+			continue
+		case actionFinalVerified:
+			obj.Committed = true
+			_ = writeJournal(s.journalPath, batch.toJournal())
+		case actionPromoteStaged:
+			if err := au.CommitStaged(ctx, obj.TempKey, obj.FinalKey); err != nil {
+				return err // keep journal; promoted objects are verified on retry
+			}
+			obj.Committed = true
+			_ = writeJournal(s.journalPath, batch.toJournal())
+		}
 	}
-	return firstErr
+	if j.TargetCursor >= 0 {
+		if err := s.saveCheckpoint(j.TargetCursor); err != nil {
+			return err // journal stays for another recovery attempt
+		}
+	}
+	removeJournal(s.journalPath)
+	if s.logger != nil {
+		s.logger.Info("storage.journal_recovered", "batch", j.BatchID, "cursor", j.TargetCursor, "objects", len(j.Objects))
+	}
+	return nil
 }
 
 // pushKuma mirrors Python's fire-and-forget Kuma push after each flush:
@@ -466,20 +1231,37 @@ func (s *Sink) pushKuma(first, last int64, rows int) {
 }
 
 func (s *Sink) saveCheckpoint(cursor int64) error {
-	if s.checkpoint == nil {
+	if cursor < 0 {
 		return nil
 	}
-	now := time.Now().UnixMilli()
-	if err := s.checkpoint.Save(&checkpoint.Record{
-		Cursor: cursor, Status: "running", UpdatedAtMs: now, Identity: s.checkpointID,
-	}); err != nil {
-		return err
+	// Never regress the committed checkpoint. A retried/older batch must not
+	// move recovery backwards.
+	if s.haveCheckpoint && cursor <= s.lastCheckpoint {
+		return nil
+	}
+	if s.checkpointSaveHook != nil {
+		if err := s.checkpointSaveHook(cursor); err != nil {
+			return err
+		}
+	}
+	if s.checkpoint != nil {
+		now := time.Now().UnixMilli()
+		if err := s.checkpoint.Save(&checkpoint.Record{
+			Cursor: cursor, Status: "running", UpdatedAtMs: now, Identity: s.checkpointID,
+		}); err != nil {
+			return err
+		}
+		s.lastCheckpoint = cursor
+		s.haveCheckpoint = true
 	}
 	// Mirror the checkpoint JSON next to the objects (S3 _checkpoint/ prefix
 	// or Databricks volume _checkpoint/), so a lost local volume still resumes.
+	// The local atomic rename is the authoritative commit point; a mirror
+	// failure is logged and retried by the next checkpoint.
 	if s.checkpointKey == "" {
 		return nil
 	}
+	now := time.Now().UnixMilli()
 	payload, err := json.Marshal(map[string]any{
 		"cursor": cursor, "status": "running", "updated_at_ms": now,
 		"pipeline": s.checkpointID.Pipeline, "chain_uid": s.checkpointID.ChainUID,
@@ -492,7 +1274,10 @@ func (s *Sink) saveCheckpoint(cursor int64) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	return s.uploader.Put(ctx, s.checkpointKey, payload)
+	if err := s.uploader.Put(ctx, s.checkpointKey, payload); err != nil && s.logger != nil {
+		s.logger.Warn("storage.checkpoint_mirror_failed", "key", s.checkpointKey, "error", err.Error())
+	}
+	return nil
 }
 
 func (s *Sink) flushLoop(ctx context.Context) {
@@ -505,7 +1290,14 @@ func (s *Sink) flushLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			dlog("flushloop-tick")
-			_ = s.FlushAll(ctx)
+			// Use a background timeout so an in-flight commit is not aborted
+			// mid-upload when the process receives SIGTERM; Close() also
+			// performs the final flush explicitly.
+			fctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			if err := s.FlushAll(fctx); err != nil && s.logger != nil {
+				s.logger.Warn("storage.interval_flush_failed", "error", err.Error())
+			}
+			cancel()
 		}
 	}
 }
@@ -515,6 +1307,20 @@ func dlog(msg string, kv ...any) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "[storage-debug %s] %s %v\n", time.Now().UTC().Format("15:04:05"), msg, kv)
+}
+
+func cursorInt(row map[string]any) int64 {
+	if v, ok := row["cursor"]; ok {
+		switch n := v.(type) {
+		case int:
+			return int64(n)
+		case int64:
+			return n
+		case float64:
+			return int64(n)
+		}
+	}
+	return cursorOf(row)
 }
 
 func cursorOf(row map[string]any) int64 {

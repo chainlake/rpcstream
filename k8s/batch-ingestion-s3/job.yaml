@@ -1,0 +1,88 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: batch-ingestion-s3
+  namespace: ingestion
+  labels:
+    app: batch-ingestion-s3
+    chain: ethereum
+spec:
+  # Bounded backfill runs once to completion; rerunning the same block range is
+  # idempotent (deterministic part-<first>-<last> object names).
+  completions: 1
+  parallelism: 1
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: batch-ingestion-s3
+        chain: ethereum
+    spec:
+      restartPolicy: OnFailure
+      # Allow SIGTERM to stop new cursors, flush the current micro-batch +
+      # checkpoint, and exit before Kubernetes sends SIGKILL.
+      terminationGracePeriodSeconds: 300
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: rpcstream
+          # Built from the repository root Dockerfile (Go binary on distroless):
+          #   docker build -t rpcstream:latest .
+          image: rpcstream:latest
+          imagePullPolicy: IfNotPresent
+          # Reads the bounded pipeline.from/pipeline.to range from the ConfigMap.
+          # Override with: ["run-backfill", "--from", "21000000", "--to", "21000999"]
+          args: ["run-backfill"]
+          env:
+            - name: PIPELINE_CONFIG
+              value: /config/pipeline.yaml
+            - name: CHAIN_PROFILES_PATH
+              value: /app/chain_profiles.yaml
+            - name: HEALTH_PORT
+              value: "0"
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: batch-ingestion-s3
+                  key: S3_ACCESS_KEY
+            - name: S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: batch-ingestion-s3
+                  key: S3_SECRET_KEY
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          volumeMounts:
+            - name: config-volume
+              mountPath: /config
+              readOnly: true
+            - name: data-volume
+              mountPath: /app/data
+      volumes:
+        - name: config-volume
+          configMap:
+            name: batch-ingestion-s3
+        - name: data-volume
+          persistentVolumeClaim:
+            claimName: batch-ingestion-s3-data

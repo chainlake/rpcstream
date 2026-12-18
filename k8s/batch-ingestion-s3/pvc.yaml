@@ -1,0 +1,18 @@
+# Persistent volume for the batch pipeline's local checkpoint, journal, and
+# local staging temp files (/app/data/batch/...). Keep this PVC across Job runs
+# so an interrupted/failed batch resumes from its checkpoint.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: batch-ingestion-s3-data
+  namespace: ingestion
+  labels:
+    app: batch-ingestion-s3
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  # Uncomment to use a specific StorageClass (defaults to the cluster default).
+  # storageClassName: standard
