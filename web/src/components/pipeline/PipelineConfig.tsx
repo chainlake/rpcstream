@@ -6,15 +6,12 @@ import { KeyValue } from '../common/KeyValue'
 
 interface PipelineConfigProps {
   pipeline: PipelineStatus
+  embedded?: boolean
 }
 
-export function PipelineConfig({ pipeline }: PipelineConfigProps) {
-  return (
-    <Card
-      title="Pipeline Configuration"
-      subtitle="Sanitized runtime configuration from the internal status API"
-      icon={SlidersHorizontal}
-    >
+export function PipelineConfig({ pipeline, embedded = false }: PipelineConfigProps) {
+  const content = (
+    <>
       <dl className="grid gap-4 sm:grid-cols-2">
         <KeyValue label="Pipeline Name" value={pipeline.name || EMPTY_VALUE} mono />
         <KeyValue label="Chain" value={pipeline.chain || EMPTY_VALUE} />
@@ -72,6 +69,16 @@ export function PipelineConfig({ pipeline }: PipelineConfigProps) {
         Only sanitized configuration fields are shown. RPC URLs, credentials, environment variables,
         filesystem paths and raw pipeline YAML are never exposed.
       </p>
+    </>
+  )
+  if (embedded) return <div>{content}</div>
+  return (
+    <Card
+      title="Pipeline Configuration"
+      subtitle="Sanitized runtime configuration from the internal status API"
+      icon={SlidersHorizontal}
+    >
+      {content}
     </Card>
   )
 }

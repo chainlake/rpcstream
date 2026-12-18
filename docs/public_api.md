@@ -70,7 +70,7 @@ error envelope:
 | `runtime` | Mapped lifecycle status, public mode and durable progress timestamp. |
 | `network` | Non-sensitive network identity only. |
 | `progress` | Chain head, processed cursor and durable commit watermark. |
-| `performance` | Rolling-window rates and current-session processed rows. |
+| `performance` | 60-second rolling-window rates and current-session processed rows. |
 | `storage` | Aggregate micro-batch buffering and committed flush counters. |
 
 ### Runtime
@@ -116,8 +116,8 @@ Internal error strings, failed stages and raw lifecycle stages are never exposed
 
 | Field | Description | Semantics |
 | --- | --- | --- |
-| `blocks_per_second` | Successful processed blocks per second. | Rolling 10-second window (500ms buckets) from runner stats; `null` when unavailable or not yet measurable. |
-| `rows_per_second` | Processed rows per second. | Same rolling window; `null` when unavailable. |
+| `blocks_per_second` | Successful processed blocks per second. | 60-second rolling window (1-second buckets) from runner stats; warm-up uses actual elapsed observation time; `null` before session start. A fully populated idle window returns 0. |
+| `rows_per_second` | Processed rows per second. | Same 60-second rolling window and warm-up semantics; `null` before session start. |
 | `processed_rows_session` | Rows reported by the runner in the current process/session. | Session cumulative; `null` until the runner session has started; resets on process restart. Not a historical total. |
 
 Reported rows are rows acknowledged through the runner processing path; for

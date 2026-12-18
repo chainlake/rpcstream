@@ -59,3 +59,32 @@ describe('formatters', () => {
     expect(formatCursorRange(null)).toBe('—')
   })
 })
+
+import { formatCompactNumber, formatElapsed, formatRelativeTime } from './format'
+
+describe('Phase 4.5 formatters', () => {
+  it('formats compact numbers only for large values', () => {
+    expect(formatCompactNumber(12500)).toBe('12.5K')
+    expect(formatCompactNumber(48720)).toBe('48.7K')
+    expect(formatCompactNumber(1982)).toBe('1,982')
+    expect(formatCompactNumber(0.08)).toBe('0.08')
+    expect(formatCompactNumber(null)).toBe('—')
+  })
+
+  it('formats relative times against an explicit reference timestamp', () => {
+    const ref = Date.parse('2026-12-18T17:40:00.000Z')
+    expect(formatRelativeTime('2026-12-18T17:39:58.000Z', ref)).toBe('2s ago')
+    expect(formatRelativeTime('2026-12-18T17:39:22.000Z', ref)).toBe('38s ago')
+    expect(formatRelativeTime('2026-12-18T17:35:00.000Z', ref)).toBe('5m ago')
+    expect(formatRelativeTime('2026-12-18T17:39:59.500Z', ref)).toBe('just now')
+    expect(formatRelativeTime(null, ref)).toBe('—')
+    expect(formatRelativeTime('invalid', ref)).toBe('—')
+  })
+
+  it('formats elapsed durations compactly', () => {
+    expect(formatElapsed(12_100)).toBe('12.1s')
+    expect(formatElapsed(1250)).toBe('1.3s')
+    expect(formatElapsed(90_000)).toBe('1m 30s')
+    expect(formatElapsed(null)).toBe('—')
+  })
+})

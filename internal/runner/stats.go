@@ -6,8 +6,10 @@ import (
 )
 
 const (
-	rateWindow       = 10 * time.Second
-	rateBucketMillis = 500
+	// 60 seconds spans several typical EVM block intervals and avoids the
+	// artificial zero-rate gaps a 10-second window produces on 12s blocks.
+	rateWindow       = 60 * time.Second
+	rateBucketMillis = 1000
 	rateBucketCount  = int(rateWindow/time.Millisecond) / rateBucketMillis
 )
 
@@ -29,14 +31,16 @@ type RuntimeStatsSnapshot struct {
 
 type rateBucket struct {
 	valid     bool
-	startMs   int64
+	offsetMs  int64 // bucket start offset since startedAt, aligned to rateBucketMillis
 	processed int64
 	rows      int64
 }
 
 // RuntimeStats is a goroutine-safe accumulator for live ingestion counters
 // and a sliding-window throughput estimate. Rates are computed from per-bucket
-// deltas within the last rateWindow, never from lifetime totals / uptime.
+// counts within the last rateWindow (60s, 1s buckets), never from lifetime
+// totals / uptime. During warm-up (<60s elapsed) the actual elapsed duration is
+// used as the denominator.
 type RuntimeStats struct {
 	mu          sync.Mutex
 	started     bool
@@ -55,8 +59,8 @@ func newRuntimeStats() *RuntimeStats {
 	return &RuntimeStats{}
 }
 
-// Start marks the beginning of a run and resets the sliding window. Counters
-// are preserved (they are zero on a fresh runner and the runner is not reused).
+// Start marks the beginning of a run/session and resets counters and the
+// sliding rate window. It is safe to call again for a runtime restart.
 func (s *RuntimeStats) Start(at time.Time) {
 	if s == nil {
 		return
@@ -68,6 +72,10 @@ func (s *RuntimeStats) Start(at time.Time) {
 	defer s.mu.Unlock()
 	s.started = true
 	s.startedAt = at
+	s.processed = 0
+	s.failed = 0
+	s.rows = 0
+	s.lastSuccess = time.Time{}
 	s.buckets = [rateBucketCount]rateBucket{}
 	s.maxProcessedCursor = 0
 	s.hasProcessedCursor = false
@@ -114,15 +122,15 @@ func (s *RuntimeStats) record(hasCursor bool, cursor int64, success bool, rows i
 	} else {
 		s.failed++
 	}
-	ms := at.UnixMilli()
-	bucketStart := ms - ((ms%rateBucketMillis)+rateBucketMillis)%rateBucketMillis
-	idx := (bucketStart / rateBucketMillis) % int64(rateBucketCount)
+	offsetMs := at.Sub(s.startedAt).Milliseconds()
+	bucketStart := floorDiv(offsetMs, rateBucketMillis) * rateBucketMillis
+	idx := floorDiv(bucketStart, rateBucketMillis) % int64(rateBucketCount)
 	if idx < 0 {
 		idx += int64(rateBucketCount)
 	}
 	b := &s.buckets[idx]
-	if !b.valid || b.startMs != bucketStart {
-		*b = rateBucket{valid: true, startMs: bucketStart}
+	if !b.valid || b.offsetMs != bucketStart {
+		*b = rateBucket{valid: true, offsetMs: bucketStart}
 	}
 	if success {
 		b.processed++
@@ -174,19 +182,19 @@ func (s *RuntimeStats) SnapshotAt(now time.Time) RuntimeStatsSnapshot {
 		return snap
 	}
 	window := rateWindow
+	fullWindow := elapsed >= rateWindow
 	if elapsed < window {
 		window = elapsed
 	}
-	windowStartMs := now.Add(-window).UnixMilli()
-	nowMs := now.UnixMilli()
+	elapsedMs := elapsed.Milliseconds()
+	windowStartOffsetMs := elapsedMs - window.Milliseconds()
 	var p, r int64
 	for i := range s.buckets {
 		b := &s.buckets[i]
-		if !b.valid {
+		if !b.valid || b.offsetMs < 0 || b.offsetMs > elapsedMs {
 			continue
 		}
-		bEndMs := b.startMs + rateBucketMillis
-		if bEndMs <= windowStartMs || b.startMs > nowMs {
+		if fullWindow && b.offsetMs <= windowStartOffsetMs {
 			continue
 		}
 		p += b.processed
@@ -201,4 +209,12 @@ func (s *RuntimeStats) SnapshotAt(now time.Time) RuntimeStatsSnapshot {
 	snap.BlocksPerSecond = &bps
 	snap.RowsPerSecond = &rps
 	return snap
+}
+
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	if a%b != 0 && (a < 0) != (b < 0) {
+		q--
+	}
+	return q
 }

@@ -116,6 +116,16 @@ response or relax access to it. Internal status responses remain
 }
 ```
 
+## Performance rate semantics
+
+`performance.blocks_per_second` and `performance.rows_per_second` are computed
+from successfully processed cursor and row counts in a bounded **60-second
+rolling window** with 1-second buckets. During warm-up (less than 60 seconds
+elapsed in the run) the actual elapsed duration is used as the denominator so
+startup does not artificially under-report throughput. Once the window is full,
+a period with no processing events returns a genuine `0` (not `null`); before
+the runner session starts the rate fields are `null`.
+
 ## Lifecycle values
 
 `runtime.state`: `starting`, `running`, `stopping`, `stopped`, `completed`,

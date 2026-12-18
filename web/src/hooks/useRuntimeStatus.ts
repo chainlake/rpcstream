@@ -1,6 +1,16 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { fetchRuntimeStatus } from '../api/client'
 import type { ConnectionState, StatusResponse } from '../api/types'
+import {
+  appendSample,
+  createHistorySample,
+  type HistorySample,
+} from '../lib/history'
+import {
+  appendRuntimeEvents,
+  deriveRuntimeEvents,
+  type RuntimeEvent,
+} from '../lib/runtimeEvents'
 
 export const POLL_INTERVAL_MS = 1500
 
@@ -9,6 +19,8 @@ export interface RuntimeStatusState {
   connection: ConnectionState
   error: string | null
   lastSuccessAt: Date | null
+  samples: HistorySample[]
+  events: RuntimeEvent[]
 }
 
 const initialState: RuntimeStatusState = {
@@ -16,6 +28,8 @@ const initialState: RuntimeStatusState = {
   connection: 'connecting',
   error: null,
   lastSuccessAt: null,
+  samples: [],
+  events: [],
 }
 
 function isAbortError(error: unknown): boolean {
@@ -27,6 +41,8 @@ function isAbortError(error: unknown): boolean {
 
 export function useRuntimeStatus(intervalMs: number = POLL_INTERVAL_MS): RuntimeStatusState {
   const [state, setState] = useState<RuntimeStatusState>(initialState)
+  const previousStatusRef = useRef<StatusResponse | null>(null)
+  const lastTimestampRef = useRef<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -46,12 +62,32 @@ export function useRuntimeStatus(intervalMs: number = POLL_INTERVAL_MS): Runtime
       try {
         const next = await fetchRuntimeStatus(controller.signal)
         if (cancelled) return
-        setState({
+
+        let acceptedSample: HistorySample | null = null
+        let newEvents: RuntimeEvent[] = []
+        if (lastTimestampRef.current !== next.timestamp) {
+          const sample = createHistorySample(next)
+          if (sample) {
+            lastTimestampRef.current = next.timestamp
+            acceptedSample = sample
+            newEvents = deriveRuntimeEvents(previousStatusRef.current, next)
+            previousStatusRef.current = next
+          }
+        }
+
+        setState((previous) => ({
           status: next,
           connection: 'connected',
           error: null,
           lastSuccessAt: new Date(),
-        })
+          samples: acceptedSample
+            ? appendSample(previous.samples, acceptedSample)
+            : previous.samples,
+          events:
+            newEvents.length > 0
+              ? appendRuntimeEvents(previous.events, newEvents)
+              : previous.events,
+        }))
       } catch (error) {
         if (cancelled) return
         if (isAbortError(error)) return

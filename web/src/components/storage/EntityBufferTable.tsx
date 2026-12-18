@@ -6,17 +6,17 @@ import { Card } from '../common/Card'
 
 interface EntityBufferTableProps {
   buffer: BufferSnapshot | null
+  embedded?: boolean
 }
 
-export function EntityBufferTable({ buffer }: EntityBufferTableProps) {
+export function EntityBufferTable({ buffer, embedded = false }: EntityBufferTableProps) {
   if (!buffer) {
-    return (
-      <Card title="Per-Entity Buffers" icon={Table2}>
-        <div className="rounded-md border border-slate-800 bg-slate-900/30 px-3 py-4 text-sm text-slate-500">
-          Per-entity buffer snapshot is not available.
-        </div>
-      </Card>
+    const unavailable = (
+      <div className="rounded-md border border-slate-800 bg-slate-900/30 px-3 py-4 text-sm text-slate-500">
+        Per-entity buffer snapshot is not available.
+      </div>
     )
+    return embedded ? <div className="p-4">{unavailable}</div> : <Card title="Per-Entity Buffers" icon={Table2}>{unavailable}</Card>
   }
 
   const rows = [...buffer.entities].sort((a, b) => {
@@ -24,18 +24,8 @@ export function EntityBufferTable({ buffer }: EntityBufferTableProps) {
     return a.entity.localeCompare(b.entity)
   })
 
-  return (
-    <Card
-      title="Per-Entity Buffers"
-      subtitle="Internal engineering view of rows currently buffered in memory per entity"
-      icon={Table2}
-      headerRight={
-        <Badge tone="slate">
-          {formatInteger(buffer.entity_count)} entities · {formatInteger(buffer.total_buffered_rows)} rows
-        </Badge>
-      }
-      contentClassName="p-0 sm:p-0"
-    >
+  const content = (
+    <>
       {rows.length === 0 ? (
         <div className="px-4 py-8 text-center text-sm text-slate-500">
           No entities currently hold buffered rows.
@@ -93,6 +83,24 @@ export function EntityBufferTable({ buffer }: EntityBufferTableProps) {
         Sorted by buffered rows descending. Estimated Bytes is a payload-size heuristic, not actual
         process memory usage.
       </p>
+    </>
+  )
+
+  if (embedded) return <div>{content}</div>
+
+  return (
+    <Card
+      title="Per-Entity Buffers"
+      subtitle="Internal engineering view of rows currently buffered in memory per entity"
+      icon={Table2}
+      headerRight={
+        <Badge tone="slate">
+          {formatInteger(buffer.entity_count)} entities · {formatInteger(buffer.total_buffered_rows)} rows
+        </Badge>
+      }
+      contentClassName="p-0 sm:p-0"
+    >
+      {content}
     </Card>
   )
 }

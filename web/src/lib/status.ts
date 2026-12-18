@@ -1,3 +1,6 @@
+import type { RPCStatus, SinkStatus, StatusResponse } from '../api/types'
+import type { HeartbeatStatus } from './history'
+
 export type Tone = 'green' | 'blue' | 'amber' | 'slate' | 'red' | 'violet'
 
 export interface BadgeMeta {
@@ -81,5 +84,95 @@ export function capabilityLabel(capability: string | null | undefined): string {
       return 'Unknown'
     default:
       return capability
+  }
+}
+
+export type HealthLevel = 'healthy' | 'warning' | 'failed' | 'unknown'
+
+export function deriveFlushHealth(sink: SinkStatus): HealthLevel {
+  if (!sink.supported || sink.capability !== 'micro_batch' || !sink.flush) return 'unknown'
+  const flush = sink.flush
+  if (sink.state === 'flush_failed') return 'failed'
+  if (flush.successful_flush_batches === 0 && flush.failed_flush_batches > 0) return 'failed'
+  if (flush.failed_flush_batches > 0) return 'warning'
+  if (flush.successful_flush_batches > 0) return 'healthy'
+  return 'unknown'
+}
+
+export function flushHealthMeta(level: HealthLevel): BadgeMeta {
+  switch (level) {
+    case 'healthy':
+      return { label: 'Healthy', tone: 'green' }
+    case 'warning':
+      return { label: 'Warning', tone: 'amber' }
+    case 'failed':
+      return { label: 'Failed', tone: 'red' }
+    case 'unknown':
+      return { label: 'Unknown', tone: 'slate' }
+  }
+}
+
+export function storageActivityMeta(level: HealthLevel): BadgeMeta {
+  switch (level) {
+    case 'healthy':
+      return { label: 'Normal', tone: 'green' }
+    case 'warning':
+      return { label: 'Warning', tone: 'amber' }
+    case 'failed':
+      return { label: 'Failed', tone: 'red' }
+    case 'unknown':
+      return { label: 'Unknown', tone: 'slate' }
+  }
+}
+
+export function deriveRPCHealth(rpc: RPCStatus): HealthLevel {
+  if (
+    rpc.breaker_state === null &&
+    rpc.current_limit === null &&
+    rpc.inflight === null &&
+    rpc.tripped === null
+  ) {
+    return 'unknown'
+  }
+  if (rpc.tripped === true || rpc.breaker_state === 'open') return 'failed'
+  if (rpc.breaker_state === 'half_open') return 'warning'
+  if (rpc.breaker_state === 'closed') return 'healthy'
+  return 'unknown'
+}
+
+export function rpcHealthMeta(level: HealthLevel): BadgeMeta {
+  switch (level) {
+    case 'healthy':
+      return { label: 'Healthy', tone: 'green' }
+    case 'warning':
+      return { label: 'Warning', tone: 'amber' }
+    case 'failed':
+      return { label: 'Failed', tone: 'red' }
+    case 'unknown':
+      return { label: 'Unknown', tone: 'slate' }
+  }
+}
+
+export function deriveCheckpointHealth(
+  status: StatusResponse,
+  heartbeat: HeartbeatStatus,
+): HealthLevel {
+  if (status.progress.commit_watermark === null) return 'unknown'
+  if (heartbeat === 'error') return 'failed'
+  if (heartbeat === 'warning') return 'warning'
+  if (heartbeat === 'healthy') return 'healthy'
+  return 'unknown'
+}
+
+export function checkpointHealthMeta(level: HealthLevel): BadgeMeta {
+  switch (level) {
+    case 'healthy':
+      return { label: 'Up to date', tone: 'green' }
+    case 'warning':
+      return { label: 'Delayed', tone: 'amber' }
+    case 'failed':
+      return { label: 'Failed', tone: 'red' }
+    case 'unknown':
+      return { label: 'Unknown', tone: 'slate' }
   }
 }

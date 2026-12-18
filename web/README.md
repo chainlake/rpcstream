@@ -112,7 +112,7 @@ not introduced in this phase. Do not add permissive CORS to the Go backend.
 
 ## Polling behavior
 
-- Poll interval: **1500 ms**.
+- Poll interval: **1500 ms**. Successful responses also feed the bounded browser-session sample/event history used by runtime timeline, charts and summary.
 - Initial fetch runs immediately when the dashboard mounts.
 - The next poll is scheduled only after the previous request settles
   (recursive `setTimeout`), so requests never overlap.
@@ -129,42 +129,90 @@ not introduced in this phase. Do not add permissive CORS to the Go backend.
 
 ## Dashboard sections
 
-- **Header**: branding, chain/network identity, runtime status badge, API
-  connection badge, last update timestamp, auto-refresh indicator, and stale
-  warning when applicable.
-- **Runtime Overview**: runtime state, execution mode, lifecycle stage, start
-  time, tracker/runner/shutdown/interrupted flags, and an error indicator
-  without raw internal error details.
-- **Progress Overview**: chain head, processed cursor (unavailable in the
-  current internal API — shown honestly as `—`), commit watermark, lag blocks,
-  failed gaps, pending completed cursors, last watermark advancement, and
-  semantic notes explaining that processed cursor is not a durable contiguous
-  frontier.
-- **Performance Overview**: rolling-window blocks/rows per second, processed and
-  failed cursor counters, processed rows, runtime start time, last successful
-  processing time.
-- **Parquet Micro-Batch Overview**: buffer metrics, flush activity and flush
-  policy for micro-batch sinks; explanatory empty state for unsupported sinks.
-  `Estimated Buffered Bytes` is explicitly labelled as an estimate of payload
-  size, not process RAM.
-- **Per-Entity Buffers**: table sorted by buffered rows descending, with
-  formatted byte sizes, monospace cursors, empty state and null cursor handling.
-- **RPC Runtime**: current concurrency limit, inflight requests, circuit-breaker
-  state, tripped status. Read-only; no URLs or credentials.
-- **Pipeline Configuration**: sanitized fields only (pipeline name, chain,
-  network, chain id, mode, sink type, entities, concurrency, max inflight, flush
-  interval, target/max file size).
+The console is organized as a Live Operations Console with fewer, larger sections:
+
+- **Header**: branding, chain/network, pipeline mode/sink, prominent runtime
+  status, API connection state, last update timestamp and auto-refresh indicator.
+  The `RUNNING` indicator has a subtle CSS breathing glow only when the runtime
+  is `running`, `runner_active === true`, the API is connected and data is fresh.
+  It respects `prefers-reduced-motion` and stops on stale/disconnected states.
+- **Runtime Heartbeat**: event-driven chronological timeline for the last 10
+  minutes (selectable 10/30/60 minutes) with event markers positioned by actual
+  event timestamps, compact 5px × 28px vertical markers, hover/click-pinned
+  tooltips, and a neutral baseline for empty periods:
+  - green: commit watermark advanced (actual `last_watermark_advance_at`, previous
+    → new watermark, elapsed since previous advancement)
+  - blue: Parquet flush succeeded (actual `last_successful_flush_at`, rows/files
+    deltas, flush duration; multiple increments between snapshots are aggregated)
+  - red: Parquet flush failed (`failed_flush_batches` increase, sanitized error
+    if provided; snapshot timestamp used because backend exposes no failure time)
+  - grey: no event in the interval (no data is fabricated)
+  A compact summary row under the timeline shows Runtime, Last watermark advance
+  (relative), Last Parquet flush (relative) and Flush status
+  (Healthy/Warning/Failed/Unknown) derived from real backend fields. The healthy
+  `RUNNING` breathing condition additionally requires fresh real ingestion
+  progress (90s warning threshold); HTTP success alone is never treated as
+  healthy progress. The standalone Recent Events list has been removed.
+- **Key Metrics**: compact 3×2 tiles for Blocks / s, Rows / s, Blockchain Lag,
+  Commit Watermark, Buffered Rows and Successful Flushes, with real-data
+  sparklines for the first three. Blocks/s and Rows/s use the backend
+  **60-second rolling window** (1-second buckets; warm-up uses actual elapsed
+  time); details live in tooltips. Null values render as `—`; no fake trends or
+  percentages are shown.
+- **Live Performance**: three stacked compact custom SVG charts (Blocks / s,
+  Rows / s, Blockchain Lag) with fixed 56px chart height, stable margins/plot
+  geometry, 5 MIN / 15 MIN / 1 HOUR range controls, adaptive non-overlapping UTC
+  time ticks, hover tooltip showing actual observed samples, empty states and
+  missing-data breaking. Long ranges are display-downsampled (min/max bucket
+  selection, max 400 rendered points on desktop, reduced budget on narrow
+  mobile) without changing stored history; nulls and gaps >10s are never
+  interpolated and no synthetic values are added.
+- **Operations Overview**: compact status rows for RPC Health, Storage Activity
+  and Checkpoint Progress with actual-data sparklines and honest status labels
+  (Healthy/Warning/Failed/Unknown, Normal, Up to date/Delayed). Full RPC,
+  buffer, flush and checkpoint numbers are available in the collapsible details
+  section; estimated buffered bytes remain explicitly labeled as estimated
+  payload size, not process RAM.
+- **Collapsible details**: single "Details & Configuration" panel containing
+  Runtime & Performance details, Operations details (RPC, buffer, flush,
+  checkpoint), sanitized Pipeline Configuration, Per-Entity Buffers and Storage
+  Flush Policy.
+
+### Browser-session history semantics
+
+- Polling remains 1500ms with no overlapping requests and AbortController cleanup.
+- History is sampled inside the single polling hook only after successful
+  responses; failed polls preserve the last snapshot without sampling.
+- Retention is bounded in memory: up to 2500 samples (~62 minutes at 1.5s) and
+  up to 500 runtime events. Nothing is persisted; reloading resets history and events.
+- Heartbeat events are derived only from successive valid snapshots (watermark
+  advancement, successful flush counter increase, failed flush counter
+  increase); repeated identical snapshots produce no events and HTTP success
+  alone produces none. Multiple counter jumps between snapshots become one
+  aggregated event without fabricated timestamps.
+- Heartbeat stall warning threshold: **90 seconds** (generic conservative
+  default because the Status API does not expose a chain-specific expected block
+  interval). Stale progress stops the breathing animation and surfaces a
+  STALLED warning in header/summary.
+- Throughput rates: backend 60-second rolling window (1s buckets), calculated
+  from successfully processed block/row counts; warm-up divides by actual
+  observed elapsed duration; a fully populated idle window returns genuine zero.
+- Charts break lines on null values and gaps longer than **10 seconds**;
+  display points are capped (max 400 desktop, lower on narrow widths) via
+  min/max downsampling of actual samples; no synthetic values or demo data are
+  generated.
+- Events are emitted only when snapshot fields change; repeated identical
+  snapshots do not produce duplicate events.
 
 ### Known backend field limitation
 
-The internal status API (`GET /api/v1/status`) does not currently expose a
-`progress.processed_cursor` field; only `progress.chain_head`,
-`progress.commit_watermark` and `progress.lag_blocks` are available. The
-console therefore displays **Processed Cursor** as `—` with a note that it is
-not exposed by the current internal status API. It does not fabricate a value
-or substitute chain head or watermark. The public API exposes a separate
-`processed_cursor` field, but this console intentionally does not use the
-public endpoint.
+The internal status API (`GET /api/v1/status`) does not expose
+`progress.processed_cursor`; only `chain_head`, `commit_watermark`,
+`lag_blocks`, gap counters and watermark advancement time are available. The UI
+keeps Processed Cursor distinct and clearly notes it is unavailable rather than
+substituting chain head or commit watermark. RPC provider latency, P95,
+success-rate and per-provider history are also not exposed by the current
+Status API and are not invented.
 
 ## Read-only behavior
 
