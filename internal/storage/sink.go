@@ -23,6 +23,7 @@ import (
 
 	"github.com/chainlake/rpcstream/internal/checkpoint"
 	"github.com/chainlake/rpcstream/internal/sink"
+	"github.com/chainlake/rpcstream/internal/utils"
 )
 
 // Uploader persists one Parquet object (S3 or Databricks Volume).
@@ -468,7 +469,79 @@ type entityBuffer struct {
 	rows  []map[string]any
 	first int64 // min cursor in buffer (filenames must be monotonic for idempotent reruns)
 	last  int64 // max cursor in buffer
+	bytes int64
 	since time.Time
+}
+
+// CursorRange is an inclusive cursor range attached to the last flushed batch.
+type CursorRange struct {
+	First int64 `json:"first"`
+	Last  int64 `json:"last"`
+}
+
+// EntityBufferSnapshot describes buffered rows for one entity.
+type EntityBufferSnapshot struct {
+	Entity         string `json:"entity"`
+	BufferedRows   int64  `json:"buffered_rows"`
+	EstimatedBytes int64  `json:"estimated_bytes"`
+	FirstCursor    *int64 `json:"first_cursor"`
+	LastCursor     *int64 `json:"last_cursor"`
+}
+
+// BufferSnapshot is the read-only view of the in-memory micro-batch buffer.
+type BufferSnapshot struct {
+	TotalBufferedRows      int64                  `json:"total_buffered_rows"`
+	EstimatedBufferedBytes int64                  `json:"estimated_buffered_bytes"`
+	EntityCount            int                    `json:"entity_count"`
+	Entities               []EntityBufferSnapshot `json:"entities"`
+}
+
+// FlushPolicySnapshot exposes the configured micro-batch flush policy.
+type FlushPolicySnapshot struct {
+	MaxFlushIntervalMs  int64  `json:"max_flush_interval_ms"`
+	TargetFileBytes     int64  `json:"target_file_bytes"`
+	MaxFileBytes        int64  `json:"max_file_bytes"`
+	FlushOnShutdown     bool   `json:"flush_on_shutdown"`
+	ActiveTriggerPolicy string `json:"active_trigger_policy"`
+	MaxRows             int    `json:"max_rows,omitempty"`
+	MaxBlocks           int64  `json:"max_blocks,omitempty"`
+	MaxBufferRecords    int    `json:"max_buffer_records,omitempty"`
+}
+
+// FlushActivitySnapshot exposes counters updated only at the durable micro-batch
+// commit boundary (after every object is published and the checkpoint saved).
+type FlushActivitySnapshot struct {
+	SuccessfulFlushBatches int64        `json:"successful_flush_batches"`
+	FailedFlushBatches     int64        `json:"failed_flush_batches"`
+	ParquetFilesPublished  int64        `json:"parquet_files_published"`
+	RowsFlushed            int64        `json:"rows_flushed"`
+	BytesWritten           int64        `json:"bytes_written"`
+	LastSuccessfulFlushAt  *time.Time   `json:"last_successful_flush_at"`
+	LastFlushDurationMs    *float64     `json:"last_flush_duration_ms"`
+	LastFlushCursorRange   *CursorRange `json:"last_flush_cursor_range"`
+	LastFlushError         *string      `json:"last_flush_error"`
+}
+
+// SinkSnapshot is the complete read-only observability snapshot of a storage
+// micro-batch sink. State is one of buffering, flushing, flush_failed, idle.
+type SinkSnapshot struct {
+	State  string                `json:"state"`
+	Buffer BufferSnapshot        `json:"buffer"`
+	Policy FlushPolicySnapshot   `json:"policy"`
+	Flush  FlushActivitySnapshot `json:"flush"`
+}
+
+type sinkFlushStats struct {
+	successfulBatches int64
+	failedBatches     int64
+	filesPublished    int64
+	rowsFlushed       int64
+	bytesWritten      int64
+	lastSuccessAt     time.Time
+	lastDuration      time.Duration
+	hasDuration       bool
+	lastRange         *CursorRange
+	lastError         string
 }
 
 // Sink buffers rows per entity and flushes Parquet objects (mirror ParquetS3Sink).
@@ -519,6 +592,15 @@ type Sink struct {
 	// checkpointSaveHook is a test seam for injecting a checkpoint-write
 	// failure after all object commits succeeded.
 	checkpointSaveHook func(cursor int64) error
+	// maxBufferConfigured records whether max_buffer_records was explicitly
+	// configured (for the policy snapshot; the safety bound always applies).
+	maxBufferConfigured bool
+	// statsMu guards the read-only observability state below. It is separate
+	// from mu/flushMu so Snapshot never blocks ingestion or an in-flight flush.
+	statsMu      sync.Mutex
+	flushing     bool
+	retryPending bool
+	flushStats   sinkFlushStats
 }
 
 // Logger is the minimal interface for debug logging (mirrors internal/logger).
@@ -588,6 +670,7 @@ func NewSink(cfg SinkConfig) *Sink {
 		// Safety memory bound; time/target-size are the primary triggers.
 		maxTotal = 1_000_000
 	}
+	maxBufferConfigured := cfg.MaxBufferRecords > 0
 	if cfg.MaxBufferRecords <= 0 {
 		cfg.MaxBufferRecords = maxTotal
 	}
@@ -608,7 +691,8 @@ func NewSink(cfg SinkConfig) *Sink {
 		targetFileBytes: cfg.TargetFileBytes, maxFileBytes: cfg.MaxFileBytes,
 		maxBufferRecords: cfg.MaxBufferRecords,
 		flushOnShutdown:  cfg.FlushOnShutdown, journalPath: journalPath,
-		lastCheckpoint: -1,
+		maxBufferConfigured: maxBufferConfigured,
+		lastCheckpoint:      -1,
 	}
 	if cfg.Checkpoint != nil {
 		if rec, err := cfg.Checkpoint.Load(cfg.CheckpointID); err == nil && rec != nil {
@@ -628,8 +712,14 @@ func (s *Sink) SetWatermarkSource(fn func() *int64) { s.watermark = fn }
 
 func (s *Sink) Start(ctx context.Context) error {
 	s.startOnce.Do(func() {
-		if err := s.recoverJournal(ctx); err != nil && s.logger != nil {
-			s.logger.Warn("storage.journal_recovery_failed", "error", err.Error())
+		if err := s.recoverJournal(ctx); err != nil {
+			s.statsMu.Lock()
+			s.retryPending = true
+			s.flushStats.lastError = utils.SanitizeMessage(err.Error(), 256)
+			s.statsMu.Unlock()
+			if s.logger != nil {
+				s.logger.Warn("storage.journal_recovery_failed", "error", err.Error())
+			}
 		}
 		if s.flushInterval > 0 {
 			go s.flushLoop(ctx)
@@ -707,6 +797,7 @@ func (s *Sink) sendEntity(ctx context.Context, topic string, rows []map[string]a
 		f.n++
 		added++
 	}
+	buf.bytes += addedBytes
 	s.totalBuffered += added
 	s.bufferedBytes += addedBytes
 	shouldFlush := s.shouldFlushLocked(buf)
@@ -774,8 +865,28 @@ type flushOptions struct {
 	forceCheckpoint bool
 }
 
-// flushLocked is the single commit path. Callers must hold s.flushMu.
+// flushLocked wraps the single commit path with observability state/counters.
+// Callers must hold s.flushMu. The inner function never updates counters before
+// the durable commit boundary succeeds.
 func (s *Sink) flushLocked(ctx context.Context, opts flushOptions) error {
+	start := time.Now()
+	s.statsMu.Lock()
+	s.flushing = true
+	s.statsMu.Unlock()
+	err := s.flushCommitLocked(ctx, opts)
+	if err != nil {
+		s.recordFlushFailure(err, time.Since(start))
+		return err
+	}
+	s.statsMu.Lock()
+	s.flushing = false
+	s.retryPending = false
+	s.statsMu.Unlock()
+	return nil
+}
+
+// flushCommitLocked is the single commit path. Callers must hold s.flushMu.
+func (s *Sink) flushCommitLocked(ctx context.Context, opts flushOptions) error {
 	dlog("flushall-enter", "only", opts.only)
 	// First finish any batch that failed at an earlier step (upload or
 	// checkpoint). This prevents overlapping batches from being committed
@@ -842,13 +953,14 @@ func (s *Sink) flushLocked(ctx context.Context, opts flushOptions) error {
 			}
 		}
 		if len(take) > 0 {
-			nb := &entityBuffer{rows: take, since: buf.since}
+			nb := &entityBuffer{rows: take, since: buf.since, bytes: estimateRowsBytes(take)}
 			nb.first, nb.last = rangeOfRows(take)
 			selected[e] = nb
 		}
 		if len(keep) > 0 {
 			buf.rows = keep
 			buf.first, buf.last = rangeOfRows(keep)
+			buf.bytes = estimateRowsBytes(keep)
 			s.buffers[e] = buf
 		} else {
 			delete(s.buffers, e)
@@ -924,9 +1036,16 @@ func (s *Sink) requeue(entity string, buf *entityBuffer) {
 	defer s.mu.Unlock()
 	cur := s.buffers[entity]
 	if cur == nil {
+		if buf.bytes == 0 && len(buf.rows) > 0 {
+			buf.bytes = estimateRowsBytes(buf.rows)
+		}
 		s.buffers[entity] = buf
 	} else {
+		if buf.bytes == 0 && len(buf.rows) > 0 {
+			buf.bytes = estimateRowsBytes(buf.rows)
+		}
 		cur.rows = append(buf.rows, cur.rows...)
+		cur.bytes += buf.bytes
 		cur.first, cur.last = rangeOfRows(cur.rows)
 	}
 	s.recalcLocked()
@@ -944,10 +1063,14 @@ func (s *Sink) recalcLocked() {
 	total := 0
 	var bytes int64
 	for _, buf := range s.buffers {
-		total += len(buf.rows)
-		for _, row := range buf.rows {
-			bytes += estimateRowBytes(row)
+		if buf == nil {
+			continue
 		}
+		if buf.bytes == 0 && len(buf.rows) > 0 {
+			buf.bytes = estimateRowsBytes(buf.rows)
+		}
+		total += len(buf.rows)
+		bytes += buf.bytes
 	}
 	s.totalBuffered = total
 	s.bufferedBytes = bytes
@@ -961,6 +1084,7 @@ func (s *Sink) recalcLocked() {
 // keys. A failure while staging therefore leaves no partial batch visible in
 // the final Hive partitions. Non-atomic uploaders fall back to direct Put.
 func (s *Sink) finishBatchLocked(ctx context.Context, batch *flushBatch) error {
+	batchStart := time.Now()
 	au, isAtomic := s.uploader.(AtomicUploader)
 	if isAtomic {
 		// Phase 1: write all temporary objects first.
@@ -1050,9 +1174,11 @@ func (s *Sink) finishBatchLocked(ctx context.Context, batch *flushBatch) error {
 	s.pending = nil
 	var first, last int64
 	var total int
+	var totalBytes int64
 	have := false
 	for _, obj := range batch.objects {
 		total += obj.Rows
+		totalBytes += int64(len(obj.body))
 		if !have || obj.First < first {
 			first = obj.First
 		}
@@ -1062,6 +1188,7 @@ func (s *Sink) finishBatchLocked(ctx context.Context, batch *flushBatch) error {
 		have = true
 	}
 	if have {
+		s.recordFlushBatch(len(batch.objects), total, totalBytes, first, last, time.Since(batchStart))
 		s.pushKuma(first, last, total)
 	}
 	return nil
@@ -1278,6 +1405,151 @@ func (s *Sink) saveCheckpoint(cursor int64) error {
 		s.logger.Warn("storage.checkpoint_mirror_failed", "key", s.checkpointKey, "error", err.Error())
 	}
 	return nil
+}
+
+func (s *Sink) recordFlushFailure(err error, dur time.Duration) {
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	s.flushing = false
+	s.retryPending = true
+	s.flushStats.failedBatches++
+	s.flushStats.lastDuration = dur
+	s.flushStats.hasDuration = true
+	if err != nil {
+		s.flushStats.lastError = utils.SanitizeMessage(err.Error(), 256)
+	}
+}
+
+func (s *Sink) recordFlushBatch(objects, rows int, bytes int64, first, last int64, dur time.Duration) {
+	now := time.Now().UTC()
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	s.flushStats.successfulBatches++
+	s.flushStats.filesPublished += int64(objects)
+	s.flushStats.rowsFlushed += int64(rows)
+	s.flushStats.bytesWritten += bytes
+	s.flushStats.lastSuccessAt = now
+	s.flushStats.lastDuration = dur
+	s.flushStats.hasDuration = true
+	s.flushStats.lastRange = &CursorRange{First: first, Last: last}
+	s.retryPending = false
+}
+
+func (s *Sink) activeTriggerPolicy() string {
+	var parts []string
+	if s.flushInterval > 0 {
+		parts = append(parts, "time_interval")
+	}
+	if s.targetFileBytes > 0 {
+		parts = append(parts, "target_file_size")
+	}
+	if s.maxBufferConfigured {
+		parts = append(parts, "max_buffer_records")
+	}
+	if s.flushMaxRows > 0 {
+		parts = append(parts, "max_rows")
+	}
+	if s.flushMaxBlock > 0 {
+		parts = append(parts, "max_blocks")
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "+")
+}
+
+// Snapshot returns a thread-safe, read-only view of the sink's buffer, flush
+// policy and committed flush counters. It never performs external I/O and
+// never blocks on an in-flight flush.
+func (s *Sink) Snapshot() *SinkSnapshot {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	bufSnap := BufferSnapshot{
+		TotalBufferedRows:      int64(s.totalBuffered),
+		EstimatedBufferedBytes: s.bufferedBytes,
+	}
+	entities := make([]EntityBufferSnapshot, 0, len(s.buffers))
+	for name, buf := range s.buffers {
+		if buf == nil || len(buf.rows) == 0 {
+			continue
+		}
+		if buf.bytes == 0 {
+			buf.bytes = estimateRowsBytes(buf.rows)
+		}
+		var firstPtr, lastPtr *int64
+		if len(buf.rows) > 0 {
+			first := buf.first
+			last := buf.last
+			firstPtr = &first
+			lastPtr = &last
+		}
+		entities = append(entities, EntityBufferSnapshot{
+			Entity:         name,
+			BufferedRows:   int64(len(buf.rows)),
+			EstimatedBytes: buf.bytes,
+			FirstCursor:    firstPtr,
+			LastCursor:     lastPtr,
+		})
+	}
+	sort.Slice(entities, func(i, j int) bool { return entities[i].Entity < entities[j].Entity })
+	bufSnap.EntityCount = len(entities)
+	bufSnap.Entities = entities
+	s.mu.Unlock()
+
+	policy := FlushPolicySnapshot{
+		MaxFlushIntervalMs:  s.flushInterval.Milliseconds(),
+		TargetFileBytes:     s.targetFileBytes,
+		MaxFileBytes:        s.maxFileBytes,
+		FlushOnShutdown:     s.flushOnShutdown,
+		ActiveTriggerPolicy: s.activeTriggerPolicy(),
+		MaxRows:             s.flushMaxRows,
+		MaxBlocks:           s.flushMaxBlock,
+		MaxBufferRecords:    s.maxBufferRecords,
+	}
+
+	s.statsMu.Lock()
+	state := "idle"
+	switch {
+	case s.flushing:
+		state = "flushing"
+	case s.retryPending:
+		state = "flush_failed"
+	case bufSnap.TotalBufferedRows > 0:
+		state = "buffering"
+	}
+	flushSnap := FlushActivitySnapshot{
+		SuccessfulFlushBatches: s.flushStats.successfulBatches,
+		FailedFlushBatches:     s.flushStats.failedBatches,
+		ParquetFilesPublished:  s.flushStats.filesPublished,
+		RowsFlushed:            s.flushStats.rowsFlushed,
+		BytesWritten:           s.flushStats.bytesWritten,
+	}
+	if !s.flushStats.lastSuccessAt.IsZero() {
+		t := s.flushStats.lastSuccessAt
+		flushSnap.LastSuccessfulFlushAt = &t
+	}
+	if s.flushStats.hasDuration {
+		ms := float64(s.flushStats.lastDuration.Microseconds()) / 1000.0
+		flushSnap.LastFlushDurationMs = &ms
+	}
+	if s.flushStats.lastRange != nil {
+		r := *s.flushStats.lastRange
+		flushSnap.LastFlushCursorRange = &r
+	}
+	if s.flushStats.lastError != "" {
+		e := s.flushStats.lastError
+		flushSnap.LastFlushError = &e
+	}
+	s.statsMu.Unlock()
+
+	return &SinkSnapshot{
+		State:  state,
+		Buffer: bufSnap,
+		Policy: policy,
+		Flush:  flushSnap,
+	}
 }
 
 func (s *Sink) flushLoop(ctx context.Context) {

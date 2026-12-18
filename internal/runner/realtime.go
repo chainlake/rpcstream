@@ -28,6 +28,9 @@ func (r *Runner) RunRealtime(ctx context.Context, src planner.CursorSource) Stat
 	// NOTE: Close is owned by the caller (run.go): final FlushCheckpoint
 	// must run before the client shuts down.
 	start := time.Now()
+	if r.runtimeStats != nil {
+		r.runtimeStats.Start(start)
+	}
 	stats := Stats{}
 	gate := make(chan struct{}, r.cfg.SinkInflightCursors)
 	for {
@@ -59,12 +62,16 @@ func (r *Runner) RunRealtime(ctx context.Context, src planner.CursorSource) Stat
 			return stats
 		}
 		out := r.processOne(ctx, c, gate)
+		now := time.Now()
 		if out.Success {
 			stats.Processed++
 		} else {
 			stats.Failed++
 		}
 		stats.Rows += int64(out.MessageCount)
+		if r.runtimeStats != nil {
+			r.runtimeStats.RecordCursor(out.Success, c, out.MessageCount, now)
+		}
 	}
 }
 

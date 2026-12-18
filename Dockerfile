@@ -1,6 +1,14 @@
 # syntax=docker/dockerfile:1
-# rpcstream production image: static Go binary on distroless.
+# rpcstream production image: React Web Console embedded in a static Go binary.
 ARG GO_VERSION=1.26
+ARG NODE_VERSION=24
+
+FROM node:${NODE_VERSION}-bookworm-slim AS frontend
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
 
 FROM golang:${GO_VERSION}-bookworm AS build
 WORKDIR /src
@@ -14,6 +22,9 @@ ENV GOPROXY=${GOPROXY_URL} \
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
+# Replace the development placeholder with the fresh React production build.
+RUN rm -rf ./internal/webui/dist && mkdir -p ./internal/webui/dist
+COPY --from=frontend /src/web/dist/ ./internal/webui/dist/
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath \
     -ldflags="-s -w" \

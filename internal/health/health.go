@@ -10,6 +10,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/chainlake/rpcstream/internal/dashboard"
+	"github.com/chainlake/rpcstream/internal/webui"
 )
 
 // Server exposes /healthz and /readyz (mirrors rpcstream/utils/health.py serve_health).
@@ -25,22 +28,53 @@ type Server struct {
 	lastAdvanceTs time.Time
 	staleSec      int64
 
+	statusMu sync.RWMutex
+	statusFn StatusFunc
+
+	publicMu sync.RWMutex
+	publicFn PublicFunc
+
+	web http.Handler
+
 	srv *http.Server
 }
 
 // WatermarkFunc returns the current commit watermark, or nil if unknown.
 type WatermarkFunc func() *int64
 
+// StatusFunc returns a read-only status snapshot for GET /api/v1/status.
+type StatusFunc func() *dashboard.Status
+
+// PublicFunc returns a read-only public overview for
+// GET /api/public/v1/overview.
+type PublicFunc func() *dashboard.PublicOverview
+
 // New creates a health server; port 0 disables it (mirrors HEALTH_PORT=0).
 // wm supplies the current commit watermark for the payload; nil disables
 // watermark reporting (plain {"status":"ok"}).
 func New(port int, wm WatermarkFunc) *Server {
+	return NewWithStatus(port, wm, nil)
+}
+
+// NewWithStatus creates the health + read-only status server on one listener.
+// The status provider is optional; when absent /api/v1/status returns a
+// consistent JSON 503 error.
+func NewWithStatus(port int, wm WatermarkFunc, status StatusFunc) *Server {
+	return NewWithProviders(port, wm, status, nil)
+}
+
+// NewWithProviders creates the health + internal status + public overview
+// server on one listener. Both providers are optional and read-only.
+func NewWithProviders(port int, wm WatermarkFunc, status StatusFunc, public PublicFunc) *Server {
 	if port <= 0 {
 		return nil
 	}
 	mux := http.NewServeMux()
 	now := time.Now()
-	s := &Server{addr: addrOf(port), startTs: now, lastAdvanceTs: now, staleSec: 300}
+	s := &Server{
+		addr: addrOf(port), startTs: now, lastAdvanceTs: now, staleSec: 300,
+		statusFn: status, publicFn: public, web: webui.Handler(),
+	}
 	if v := os.Getenv("HEALTH_STALE_SEC"); v != "" {
 		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 {
 			s.staleSec = n
@@ -68,11 +102,120 @@ func New(port int, wm WatermarkFunc) *Server {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		writeJSON(w, map[string]any{"status": "starting"})
 	})
+	mux.HandleFunc("/api/v1/status", s.handleStatus)
+	mux.HandleFunc("/api/public/v1/overview", s.handlePublicOverview)
+	mux.HandleFunc("/", s.handleFallback)
 	s.srv = &http.Server{Addr: s.addr, Handler: mux}
 	return s
 }
 
 func (s *Server) SetReady(v bool) { s.ready.Store(v) }
+
+// SetStatusFunc attaches or replaces the read-only status provider.
+func (s *Server) SetStatusFunc(fn StatusFunc) {
+	if s == nil {
+		return
+	}
+	s.statusMu.Lock()
+	s.statusFn = fn
+	s.statusMu.Unlock()
+}
+
+// SetPublicFunc attaches or replaces the read-only public overview provider.
+func (s *Server) SetPublicFunc(fn PublicFunc) {
+	if s == nil {
+		return
+	}
+	s.publicMu.Lock()
+	s.publicFn = fn
+	s.publicMu.Unlock()
+}
+
+func (s *Server) publicSnapshot() *dashboard.PublicOverview {
+	s.publicMu.RLock()
+	fn := s.publicFn
+	s.publicMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+func (s *Server) handlePublicOverview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET is supported")
+		return
+	}
+	overview := s.publicSnapshot()
+	if overview == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "status_unavailable", "public overview provider is not configured")
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=3, stale-while-revalidate=5")
+	writeJSON(w, overview)
+}
+
+func (s *Server) statusSnapshot() *dashboard.Status {
+	s.statusMu.RLock()
+	fn := s.statusFn
+	s.statusMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET is supported")
+		return
+	}
+	st := s.statusSnapshot()
+	if st == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "status_unavailable", "status provider is not configured")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, st)
+}
+
+func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	if p == "/api" || strings.HasPrefix(p, "/api/") ||
+		strings.HasPrefix(p, "/health") || strings.HasPrefix(p, "/readyz") {
+		s.handleNotFound(w, r)
+		return
+	}
+	if s.web == nil {
+		s.handleNotFound(w, r)
+		return
+	}
+	s.web.ServeHTTP(w, r)
+}
+
+func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {
+	writeAPIError(w, http.StatusNotFound, "not_found", "unknown route")
+}
+
+// APIError is the consistent JSON error envelope used by API routes.
+type APIError struct {
+	Error     string    `json:"error"`
+	Message   string    `json:"message"`
+	Timestamp time.Time `json:"timestamp"`
+}
+
+func writeAPIError(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(APIError{
+		Error:     code,
+		Message:   message,
+		Timestamp: time.Now().UTC(),
+	})
+}
 
 // snapshot builds the Python-compatible payload, tracking watermark
 // progress so a stalled pipeline is visible (and returns HTTP 503).

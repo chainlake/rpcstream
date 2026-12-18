@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -11,10 +12,13 @@ import (
 // Mirrors Python's kuma.push URL shape:
 // GET {url}?status=up&msg=blocks <first>-<last>&ping=<ms>
 func TestKumaPushURLShape(t *testing.T) {
+	var mu sync.Mutex
 	var gotPath, gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		gotPath = r.URL.Path
 		gotQuery = r.URL.RawQuery
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
@@ -26,20 +30,29 @@ func TestKumaPushURLShape(t *testing.T) {
 	s.pushKuma(100, 149, 5000)
 	// pushKuma is fire-and-forget; poll briefly for the async GET.
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && gotQuery == "" {
+	for {
+		mu.Lock()
+		done := gotQuery != ""
+		mu.Unlock()
+		if done || !time.Now().Before(deadline) {
+			break
+		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !strings.Contains(gotPath, "/api/push/abc123") {
-		t.Fatalf("path = %q", gotPath)
+	mu.Lock()
+	path, query := gotPath, gotQuery
+	mu.Unlock()
+	if !strings.Contains(path, "/api/push/abc123") {
+		t.Fatalf("path = %q", path)
 	}
-	if !strings.Contains(gotQuery, "status=up") {
-		t.Fatalf("missing status=up: %q", gotQuery)
+	if !strings.Contains(query, "status=up") {
+		t.Fatalf("missing status=up: %q", query)
 	}
-	if !strings.Contains(gotQuery, "msg=blocks+100-149") && !strings.Contains(gotQuery, "msg=blocks%20100-149") {
-		t.Fatalf("missing msg blocks range: %q", gotQuery)
+	if !strings.Contains(query, "msg=blocks+100-149") && !strings.Contains(query, "msg=blocks%20100-149") {
+		t.Fatalf("missing msg blocks range: %q", query)
 	}
-	if !strings.Contains(gotQuery, "ping=") {
-		t.Fatalf("missing ping: %q", gotQuery)
+	if !strings.Contains(query, "ping=") {
+		t.Fatalf("missing ping: %q", query)
 	}
 }
 
@@ -50,9 +63,12 @@ func TestKumaPushDisabledWhenEmpty(t *testing.T) {
 }
 
 func TestKumaPushUsesAmpersandWhenURLHasQuery(t *testing.T) {
+	var mu sync.Mutex
 	var gotRaw string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		gotRaw = r.URL.String()
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
@@ -63,11 +79,20 @@ func TestKumaPushUsesAmpersandWhenURLHasQuery(t *testing.T) {
 	})
 	s.pushKuma(5, 9, 10)
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && gotRaw == "" {
+	for {
+		mu.Lock()
+		done := gotRaw != ""
+		mu.Unlock()
+		if done || !time.Now().Before(deadline) {
+			break
+		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	mu.Lock()
+	raw := gotRaw
+	mu.Unlock()
 	// "?" already present -> append with "&", not a second "?".
-	if strings.Count(gotRaw, "?") != 1 || !strings.Contains(gotRaw, "&status=up") {
-		t.Fatalf("query join wrong: %q", gotRaw)
+	if strings.Count(raw, "?") != 1 || !strings.Contains(raw, "&status=up") {
+		t.Fatalf("query join wrong: %q", raw)
 	}
 }

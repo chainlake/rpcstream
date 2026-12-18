@@ -15,6 +15,7 @@ import (
 	"github.com/chainlake/rpcstream/internal/chain"
 	"github.com/chainlake/rpcstream/internal/checkpoint"
 	"github.com/chainlake/rpcstream/internal/config"
+	"github.com/chainlake/rpcstream/internal/dashboard"
 	"github.com/chainlake/rpcstream/internal/health"
 	"github.com/chainlake/rpcstream/internal/kafka"
 	"github.com/chainlake/rpcstream/internal/logger"
@@ -69,6 +70,8 @@ type wired struct {
 	kstate *kafka.StateLoader
 	cid    checkpoint.Identity
 	wid    watermark.Identity
+	sched  *rpc.Scheduler
+	sink   sink.Interface
 }
 
 // wireRunner builds scheduler + watermark (+checkpoint resume) + runner.
@@ -81,7 +84,7 @@ func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.Pipel
 		Pipeline: id.Pipeline, ChainUID: id.ChainUID, ChainType: id.ChainType,
 		Network: id.Network, Mode: id.Mode, PrimaryUnit: id.PrimaryUnit, Entities: id.Entities,
 	}
-	w := &wired{cid: cid, wid: id}
+	w := &wired{cid: cid, wid: id, sched: sched}
 	// ---- checkpoint resume (file or kafka) ----
 	if rt.SinkType == "parquet_s3" || rt.SinkType == "databricks" {
 		path := "./data/checkpoint.json"
@@ -141,6 +144,7 @@ func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.Pipel
 			"configured", rt.SinkType,
 			"note", "parquet_s3/databricks sinks land later in batch-5; running on blackhole, file checkpoint still persists")
 	}
+	w.sink = snk
 	w.wm = watermark.NewManager(id, w.resume, rt.Checkpoint.MaxGapAgeSec, rt.Checkpoint.MaxGapCount,
 		rt.Checkpoint.MaxPendingCompleted, rt.Checkpoint.StatePersistWindow)
 	if wmSink, ok := snk.(interface{ SetWatermarkSource(func() *int64) }); ok {
@@ -241,10 +245,15 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	if rt.PipelineMode == "backfill" {
 		return runBackfillRange(ctx, rt, sched, w.runner, w.wm, log)
 	}
-	// Health endpoint for Uptime Kuma (mirrors Python serve_health):
-	// GET /healthz -> {"status","uptime_sec","watermark_cursor",...}.
+	lc := dashboard.NewLifecycle("realtime")
+	// Chain-head tracker is initialized before the runner starts executing.
+	tr := tracker.New(sched, time.Duration(rt.Tracker.PollInterval*float64(time.Second)))
+	lc.SetTrackerInitialized()
+	// Existing health/status server on HEALTH_PORT (mirrors Python serve_health):
+	// GET /healthz -> {"status","uptime_sec","watermark_cursor",...};
+	// GET /api/v1/status -> read-only runtime observability.
 	// HEALTH_PORT=0 disables it (prefect-worker sets 0).
-	healthSrv := startHealthServer(ctx, w, log)
+	healthSrv := startHealthServer(ctx, rt, sched, w.runner, w.wm, tr, lc, log)
 	if healthSrv != nil {
 		defer func() {
 			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -260,7 +269,6 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	// Storage micro-batch flushing is owned by the sink itself (interval +
 	// size triggers + flush_on_shutdown). The old per-second checkpoint loop
 	// flushed every block and produced tiny files; do not start it here.
-	tr := tracker.New(sched, time.Duration(rt.Tracker.PollInterval*float64(time.Second)))
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go tr.Run(tctx)
@@ -268,10 +276,14 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	log.Info("realtime.start",
 		"pipeline", rt.PipelineName, "chain", rt.NetworkLabel,
 		"start", fmt.Sprintf("%v", rt.StartCursor), "resume", resumeVal(w.resume))
+	lc.SetRunnerActive(true)
 	stats := w.runner.RunRealtime(ctx, src)
 	cur := w.wm.Cursor()
 	if ctx.Err() != nil {
+		lc.RequestShutdown()
 		log.Info("shutdown.signal", "reason", ctx.Err().Error(), "stage", "stopped_accepting_new_cursors")
+	} else {
+		lc.MarkStopping(dashboard.StageFinalizing)
 	}
 	log.Info("realtime.stopped",
 		"processed", stats.Processed, "failed", stats.Failed, "rows", stats.Rows,
@@ -284,9 +296,11 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 	}
 	fcancel()
 	if err := w.runner.Close(); err != nil {
+		lc.Fail(err.Error())
 		log.Warn("realtime.shutdown_flush_failed", "error", err.Error())
 		return err
 	}
+	lc.Stop(dashboard.StageRuntimeStopped)
 	log.Info("shutdown.complete", "watermark", resumeVal(w.wm.Cursor()))
 	return nil
 }
@@ -425,7 +439,8 @@ func nilLoggerFromRT() logIface {
 	return log
 }
 
-func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, _ *rpc.Scheduler, r *runner.Runner, wm *watermark.Manager, log logIface) error {
+func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, sched *rpc.Scheduler, r *runner.Runner, wm *watermark.Manager, log logIface) error {
+	lc := dashboard.NewLifecycle("backfill")
 	var start int64
 	switch v := rt.StartCursor.(type) {
 	case int64:
@@ -433,7 +448,9 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, _ *rpc.Sche
 	case int:
 		start = int64(v)
 	default:
-		return fmt.Errorf("backfill needs integer start, got %v", rt.StartCursor)
+		err := fmt.Errorf("backfill needs integer start, got %v", rt.StartCursor)
+		lc.Fail(err.Error())
+		return err
 	}
 	// Resume: checkpoint cursor+1 wins over pipeline.from (mirror build_cursor_source).
 	if cur := wm.Cursor(); cur != nil && *cur+1 > start {
@@ -441,8 +458,18 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, _ *rpc.Sche
 	}
 	src, err := planner.NewBackfill(start, *rt.EndCursor)
 	if err != nil {
+		lc.Fail(err.Error())
 		return err
 	}
+	healthSrv := startHealthServer(ctx, rt, sched, r, wm, nil, lc, log)
+	if healthSrv != nil {
+		defer func() {
+			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = healthSrv.Shutdown(cctx)
+		}()
+	}
+	lc.SetRunnerActive(true)
 	stats := r.RunBackfill(ctx, src)
 	cur := wm.Cursor()
 	var curVal int64 = -1
@@ -455,6 +482,9 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, _ *rpc.Sche
 		"took_ms", stats.Took.Milliseconds(), "watermark", curVal, "interrupted", interrupted)
 	if interrupted {
 		log.Info("shutdown.signal", "reason", ctx.Err().Error(), "stage", "stopped_accepting_new_cursors")
+		lc.RequestShutdown()
+	} else {
+		lc.MarkStopping(dashboard.StageFinalizing)
 	}
 	// Final durability boundary: always flush buffered rows/checkpoint and
 	// close the sink even when SIGTERM/SIGINT interrupted the range.
@@ -466,22 +496,30 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, _ *rpc.Sche
 	fctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	if err := r.FlushCheckpoint(fctx, rt.Topics.Checkpoint, status); err != nil {
+		lc.Fail(err.Error())
 		_ = r.Close()
 		return fmt.Errorf("final checkpoint flush: %w", err)
 	}
 	if err := r.Close(); err != nil {
+		lc.Fail(err.Error())
 		return fmt.Errorf("shutdown flush: %w", err)
 	}
 	log.Info("shutdown.complete", "watermark", curVal, "interrupted", interrupted)
 	if interrupted {
+		lc.Interrupt()
 		return nil
 	}
 	if stats.Failed > 0 {
-		return fmt.Errorf("backfill completed with %d failed cursors (watermark=%d)", stats.Failed, curVal)
+		err := fmt.Errorf("backfill completed with %d failed cursors (watermark=%d)", stats.Failed, curVal)
+		lc.Fail(err.Error())
+		return err
 	}
 	if os.Getenv("RPCSTREAM_STRICT_WATERMARK") != "" && curVal != *rt.EndCursor {
-		return fmt.Errorf("watermark %d != end %d", curVal, *rt.EndCursor)
+		err := fmt.Errorf("watermark %d != end %d", curVal, *rt.EndCursor)
+		lc.Fail(err.Error())
+		return err
 	}
+	lc.Complete()
 	return nil
 }
 
@@ -497,7 +535,7 @@ func nowMs() int64 { return time.Now().UnixMilli() }
 // startHealthServer mirrors Python's serve_health(engine) background task:
 // GET /healthz -> commit watermark + lag + stall detection (Uptime Kuma target).
 // HEALTH_PORT=0 disables it (prefect-worker sets 0). Returns nil when disabled.
-func startHealthServer(ctx context.Context, w *wired, log logIface) *health.Server {
+func startHealthServer(ctx context.Context, rt *config.RuntimeConfig, sched *rpc.Scheduler, r *runner.Runner, wm *watermark.Manager, tr dashboard.TrackerSource, lc *dashboard.Lifecycle, log logIface) *health.Server {
 	port := 8080
 	if v := strings.TrimSpace(os.Getenv("HEALTH_PORT")); v != "" {
 		n, err := strconv.Atoi(v)
@@ -507,12 +545,30 @@ func startHealthServer(ctx context.Context, w *wired, log logIface) *health.Serv
 		}
 		port = n
 	}
-	srv := health.New(port, func() *int64 {
-		if w == nil || w.wm == nil {
+	comps := dashboard.Components{
+		Config:    rt,
+		Lifecycle: lc,
+	}
+	if tr != nil {
+		comps.Tracker = tr
+	}
+	if wm != nil {
+		comps.Watermark = wm
+	}
+	if sched != nil {
+		comps.Scheduler = sched
+	}
+	if r != nil {
+		comps.Runner = r
+		comps.Sink = r.Sink()
+	}
+	agg := dashboard.NewAggregator(comps)
+	srv := health.NewWithProviders(port, func() *int64 {
+		if wm == nil {
 			return nil
 		}
-		return w.wm.Cursor()
-	})
+		return wm.Cursor()
+	}, agg.Status, agg.PublicOverview)
 	if srv == nil {
 		return nil
 	}

@@ -66,6 +66,9 @@ type Runner struct {
 	// OnAdvance fires after the watermark advances past cursor (used by the
 	// file-checkpoint writer; Kafka mode persists via watermark topics).
 	OnAdvance func(cursor int64)
+	// runtimeStats is the thread-safe live statistics store read by the
+	// read-only status API.
+	runtimeStats *RuntimeStats
 }
 
 // New wires the runner. topics maps entity->kafka topic (or blackhole topic).
@@ -82,7 +85,10 @@ func New(cfg Config, sched *rpc.Scheduler, fetch FetchFunc, s sink.Interface, to
 	if cfg.SinkCooldown <= 0 {
 		cfg.SinkCooldown = 15 * time.Second
 	}
-	return &Runner{cfg: cfg, sched: sched, fetch: fetch, sink: s, topics: topics, wm: wm, log: log}
+	return &Runner{
+		cfg: cfg, sched: sched, fetch: fetch, sink: s, topics: topics, wm: wm, log: log,
+		runtimeStats: newRuntimeStats(),
+	}
 }
 
 // WithTracer enables per-cursor spans (nil = disabled, mirrors sampleRate=0).
@@ -100,6 +106,19 @@ func (r *Runner) WithDLQ(d *DLQConfig) *Runner {
 // Close shuts down the sink (owned by the run layer, after final flush).
 func (r *Runner) Close() error { return r.sink.Close() }
 
+// Sink returns the configured sink (read-only wiring accessor for status
+// aggregation; callers must not mutate it).
+func (r *Runner) Sink() sink.Interface { return r.sink }
+
+// StatsSnapshot returns the live runtime statistics without waiting for the
+// runner to exit.
+func (r *Runner) StatsSnapshot() RuntimeStatsSnapshot {
+	if r == nil || r.runtimeStats == nil {
+		return RuntimeStatsSnapshot{}
+	}
+	return r.runtimeStats.Snapshot()
+}
+
 // FetchEVM adapts evm.FetchBlock to FetchFunc with a fixed entity set.
 func FetchEVM(s *rpc.Scheduler, entities []string) FetchFunc {
 	return func(ctx context.Context, cursor int64) (engine.RowBundle, rpc.PhaseStat, error) {
@@ -115,6 +134,9 @@ func (r *Runner) RunBackfill(ctx context.Context, src planner.CursorSource) Stat
 	// NOTE: Close is owned by the caller (run.go): final FlushCheckpoint
 	// must run before the client shuts down.
 	start := time.Now()
+	if r.runtimeStats != nil {
+		r.runtimeStats.Start(start)
+	}
 	workers := r.cfg.Concurrency
 	if r.tx != nil {
 		workers = 1
@@ -136,6 +158,7 @@ func (r *Runner) RunBackfill(ctx context.Context, src planner.CursorSource) Stat
 		defer wg.Done()
 		for j := range jobs {
 			out := r.processOne(ctx, j.cursor, sinkGate)
+			now := time.Now()
 			mu.Lock()
 			if out.Success {
 				stats.Processed++
@@ -144,6 +167,9 @@ func (r *Runner) RunBackfill(ctx context.Context, src planner.CursorSource) Stat
 			}
 			stats.Rows += int64(out.MessageCount)
 			mu.Unlock()
+			if r.runtimeStats != nil {
+				r.runtimeStats.RecordCursor(out.Success, j.cursor, out.MessageCount, now)
+			}
 		}
 	}
 	wg.Add(workers)

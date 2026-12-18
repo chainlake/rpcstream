@@ -77,6 +77,7 @@ type Manager struct {
 	statePersistWindow  int
 
 	pendingTombstones []int64
+	lastAdvance       time.Time
 
 	// observability hooks (wired by engine; default no-op)
 	OnGapForced func(forced int, oldest, newest int64)
@@ -300,6 +301,18 @@ func (m *Manager) Snapshot() (cursor *int64, gaps int, pending int) {
 	return cursor, len(m.failed), len(m.completed)
 }
 
+// LastAdvance returns the last time the contiguous watermark advanced, or nil
+// if it has never advanced.
+func (m *Manager) LastAdvance() *time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastAdvance.IsZero() {
+		return nil
+	}
+	t := m.lastAdvance
+	return &t
+}
+
 // TakeTombstones drains committed cursor keys needing compaction tombstones.
 func (m *Manager) TakeTombstones() []int64 {
 	m.mu.Lock()
@@ -325,6 +338,9 @@ func (m *Manager) advanceLocked() *int64 {
 		m.next = &n
 		cc := c
 		advanced = &cc
+	}
+	if advanced != nil {
+		m.lastAdvance = time.Now()
 	}
 	if advanced != nil && len(m.stateVersions) > 0 {
 		// Prune committed versions for compaction tombstones (mirror Python:
