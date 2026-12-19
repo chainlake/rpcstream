@@ -193,7 +193,7 @@ services:
     volumes:
       - ./pipeline.yaml:/app/pipeline.yaml:ro
       - rpcstream-data:/app/data
-    command: ["--from", "latest"]
+    command: ["--from", "checkpoint"]
 
   # Prefect OSS server (self-hosted, SQLite). No cloud account needed.
   # Prefect worker runs backfill flows in-process, same code path as manual.
