@@ -255,3 +255,69 @@ func TestFetchEntitiesIncludesDerivedTokenTransfer(t *testing.T) {
 		t.Fatalf("token_transfer must not be added unless requested: %v", without)
 	}
 }
+
+func TestRunBackfillEntityOverride(t *testing.T) {
+	t.Setenv("CHAIN_PROFILES_PATH", "/home/ubuntu/repos/rpcstream/internal/config/profiles/chain_profiles.yaml")
+	dir := t.TempDir()
+	p := filepath.Join(dir, "pipeline.yaml")
+	content := `
+logLevel: info
+pipeline:
+  name: base_pipe
+  from: checkpoint
+chain: {name: ethereum, network: mainnet}
+entities: [block, transaction, log, token_transfer]
+erpc: {project_id: main, base_url: http://localhost:4000, timeout_sec: 10, max_retries: 1, inflight: {max_inflight: 10}}
+kafka: {connection: {bootstrap_servers: "localhost:9092"}, common: {topic_template: "{namespace}.{kind}_{entity}"}, producer: {linger_ms: 50, batch_size: 65536, compression_type: lz4}, streaming: {batch_size: 100, flush_interval_ms: 50, queue_maxsize: 100}, schemaRegistry: {enabled: false, type: avro, url: "http://localhost:30081"}, eos: {enabled: false}}
+`
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadPipelineConfig(p)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	rt, err := config.Resolve(cfg)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(rt.Entities) != 4 {
+		t.Fatalf("baseline entities = %v", rt.Entities)
+	}
+
+	only, err := applyBackfillEntityOverride(cfg, rt, "token_transfer")
+	if err != nil {
+		t.Fatalf("override: %v", err)
+	}
+	if len(only.Entities) != 1 || only.Entities[0] != "token_transfer" {
+		t.Fatalf("override entities = %v", only.Entities)
+	}
+	for _, e := range []string{"block", "receipt", "log"} {
+		if !containsStr(only.Internal, e) {
+			t.Fatalf("override internal = %v, missing %q", only.Internal, e)
+		}
+	}
+	if _, ok := only.Topics.Main["token_transfer"]; !ok {
+		t.Fatalf("override topics missing token_transfer: %v", only.Topics.Main)
+	}
+	if _, ok := only.Topics.Main["block"]; ok {
+		t.Fatalf("override topics should not include block: %v", only.Topics.Main)
+	}
+	if fe := fetchEntities(only.Internal, only.Entities); !containsStr(fe, "token_transfer") {
+		t.Fatalf("fetchEntities = %v, missing token_transfer", fe)
+	}
+
+	all, err := applyBackfillEntityOverride(cfg, rt, "  ")
+	if err != nil {
+		t.Fatalf("empty override: %v", err)
+	}
+	if len(all.Entities) != 4 {
+		t.Fatalf("empty override must keep pipeline entities, got %v", all.Entities)
+	}
+}
+
+func TestRunBackfillCommandHasEntityFlag(t *testing.T) {
+	if runBackfillCmd().Flags().Lookup("entity") == nil {
+		t.Fatalf("run-backfill missing --entity flag")
+	}
+}

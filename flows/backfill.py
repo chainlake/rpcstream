@@ -8,6 +8,10 @@ Pick the range by blocks OR by dates (exactly one pair):
   from_block / to_block: integer block numbers, inclusive.
   from_date / to_date:   "YYYY-MM-DD" UTC days, inclusive.
 
+entities is optional: null/empty backfills every entity configured in
+pipeline.yaml; an explicit list (e.g. ["token_transfer"]) restricts the
+backfill to those entities via the Go binary's --entity flag.
+
 The Go engine handles sinks/recovery itself; this flow only orchestrates.
 """
 
@@ -20,8 +24,6 @@ import urllib.request
 from datetime import datetime, timezone
 
 from prefect import flow, get_run_logger, task
-
-DEFAULT_ENTITIES = ["block", "transaction", "log", "token_transfer"]
 
 
 def _go_binary() -> str:
@@ -162,8 +164,10 @@ def run_backfill_task(
         "--to", str(to_block),
         "--workers", str(workers),
     ]
+    if entities:
+        cmd += ["--entity", ",".join(entities)]
     logger.info("go backfill: %s", " ".join(cmd))
-    logger.info("entities=%s (driven by pipeline.yaml)", ",".join(entities))
+    logger.info("entities=%s", ",".join(entities) if entities else "all (pipeline.yaml)")
     subprocess.run(cmd, check=True)
     return {
         "from_block": from_block,
@@ -186,11 +190,14 @@ def backfill(
     logger = get_run_logger()
     erpc_url = _erpc_full_url()
     logger.info("eRPC endpoint for date resolution: %s", erpc_url)
-    entity_list = list(entities) if entities else list(DEFAULT_ENTITIES)
+    raw_entities = entities
+    if isinstance(raw_entities, str):
+        raw_entities = raw_entities.split(",")
+    entity_list = [e.strip() for e in (raw_entities or []) if isinstance(e, str) and e.strip()]
     fb, tb = _resolve_range(erpc_url, from_block, to_block, from_date, to_date)
     logger.info(
         "backfill range resolved: blocks %d..%d (%d blocks), entities=%s",
-        fb, tb, tb - fb + 1, ",".join(entity_list),
+        fb, tb, tb - fb + 1, ",".join(entity_list) if entity_list else "all (pipeline.yaml)",
     )
     config_path = os.getenv("PIPELINE_CONFIG", "/app/pipeline.yaml")
     return run_backfill_task(config_path, fb, tb, entity_list, workers)

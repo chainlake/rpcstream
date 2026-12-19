@@ -27,9 +27,7 @@ deployments:
       to_block: null
       from_date: null
       to_date: null
-      entities:
-        - block
-        - transaction
-        - log
-        - token_transfer
+      # null/empty = all entities configured in pipeline.yaml.
+      # Set a subset (e.g. [token_transfer]) to backfill only those entities.
+      entities: null
       workers: 4

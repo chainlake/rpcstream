@@ -393,11 +393,16 @@ func mustCfg() *config.PipelineConfig {
 func runBackfillCmd() *cobra.Command {
 	var from, to int64
 	var workers int
+	var entityOverride string
 	cmd := &cobra.Command{
 		Use:   "run-backfill",
 		Short: "Bounded backfill to sink (e2e engine proof, mirrors benchmark --sink blackhole)",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			_, rt, log, err := loadCfg()
+			cfg, rt, log, err := loadCfg()
+			if err != nil {
+				return err
+			}
+			rt, err = applyBackfillEntityOverride(cfg, rt, entityOverride)
 			if err != nil {
 				return err
 			}
@@ -414,7 +419,6 @@ func runBackfillCmd() *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
-			cfg := mustCfg()
 			obsHandles, shutdownObs := setupObs(ctx, cfg, log)
 			defer shutdownObs()
 			sched := schedulerFromRT(rt, cfg)
@@ -429,7 +433,20 @@ func runBackfillCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&from, "from", 0, "start cursor (overrides pipeline.from)")
 	cmd.Flags().Int64Var(&to, "to", 0, "end cursor inclusive (overrides pipeline.to)")
 	cmd.Flags().IntVar(&workers, "workers", 0, "override engine.concurrency")
+	cmd.Flags().StringVar(&entityOverride, "entity", "", "comma-separated entity override (default: pipeline.yaml entities)")
 	return cmd
+}
+
+// applyBackfillEntityOverride re-resolves the runtime config when --entity is
+// set so entities, internal fetch dependencies, topic maps and checkpoint
+// identity all reflect the requested entity subset.
+func applyBackfillEntityOverride(cfg *config.PipelineConfig, rt *config.RuntimeConfig, override string) (*config.RuntimeConfig, error) {
+	override = strings.TrimSpace(override)
+	if override == "" {
+		return rt, nil
+	}
+	cfg.Entities = splitEntities(override)
+	return config.Resolve(cfg)
 }
 
 // runBackfillWithRT wires and executes a bounded backfill from root --from/--to.
