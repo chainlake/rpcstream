@@ -28,6 +28,12 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 		// Uptime Kuma push monitor heartbeat (fire-and-forget after flush).
 		KumaPushURL: strings.TrimSpace(os.Getenv("KUMA_PUSH_URL")),
 	}
+	if store != nil && store.Path() != "" {
+		// Isolate spool directories per checkpoint file so a backfill
+		// (checkpoint-backfill.json) never clears realtime spool data.
+		base := strings.TrimSuffix(filepath.Base(store.Path()), filepath.Ext(store.Path()))
+		scfg.SpoolDir = filepath.Join(filepath.Dir(store.Path()), "spool-"+base)
+	}
 	flush := rt.Flush
 	if flush.IntervalSeconds <= 0 && cfg != nil {
 		flush = cfg.EffectiveFlush(rt.SinkType)

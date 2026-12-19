@@ -196,17 +196,35 @@ func (u *S3Uploader) Commit(ctx context.Context, tempKey, finalKey string, body 
 	return nil
 }
 
-// CommitStaged reads the locally staged file and atomically PUTs it to the
-// final S3 key, then removes the local temp file.
+// CommitStaged streams the locally staged file to the final S3 key, then
+// removes the local temp file.
 func (u *S3Uploader) CommitStaged(ctx context.Context, tempKey, finalKey string) error {
-	body, err := os.ReadFile(u.StagingPath(tempKey))
-	if err != nil {
-		return fmt.Errorf("s3 commit %s -> %s: %w", tempKey, finalKey, err)
-	}
-	if err := u.put(ctx, finalKey, body); err != nil {
+	if err := u.putFile(ctx, finalKey, u.StagingPath(tempKey)); err != nil {
 		return fmt.Errorf("s3 commit %s -> %s: %w", tempKey, finalKey, err)
 	}
 	_ = u.Abort(ctx, tempKey)
+	return nil
+}
+
+func (u *S3Uploader) putFile(ctx context.Context, key, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	_, err = u.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(u.bucket),
+		Key:           aws.String(key),
+		Body:          f,
+		ContentLength: aws.Int64(info.Size()),
+	})
+	if err != nil {
+		return fmt.Errorf("s3 put %s: %w", key, err)
+	}
 	return nil
 }
 
@@ -296,6 +314,11 @@ func (u *DatabricksUploader) SetStagingDir(dir string) {
 	}
 }
 
+// StagingPath returns the local path used to stage a temporary object.
+func (u *DatabricksUploader) StagingPath(key string) string {
+	return u.localStagingPath(key)
+}
+
 func (u *DatabricksUploader) localStagingPath(key string) string {
 	return localStagingPath(u.stagingDir, key)
 }
@@ -311,11 +334,16 @@ func (u *DatabricksUploader) objectPath(key string) string {
 
 // Put uploads one object (overwrite=true for idempotent reruns).
 func (u *DatabricksUploader) Put(ctx context.Context, key string, body []byte) error {
+	return u.putReader(ctx, key, bytes.NewReader(body), int64(len(body)))
+}
+
+func (u *DatabricksUploader) putReader(ctx context.Context, key string, body io.Reader, size int64) error {
 	endpoint := u.host + "/api/2.0/fs/files/" + u.objectPath(key) + "?overwrite=true"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, body)
 	if err != nil {
 		return err
 	}
+	req.ContentLength = size
 	req.Header.Set("Authorization", "Bearer "+u.token)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := u.http.Do(req)
@@ -327,6 +355,21 @@ func (u *DatabricksUploader) Put(ctx context.Context, key string, body []byte) e
 		return fmt.Errorf("databricks put %s: status %d", key, resp.StatusCode)
 	}
 	return nil
+}
+
+// putFile streams one local file directly to the Files API without loading it
+// into memory.
+func (u *DatabricksUploader) putFile(ctx context.Context, key, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	return u.putReader(ctx, key, f, info.Size())
 }
 
 // Stage writes the temporary Parquet file to local disk (on the persistent
@@ -352,14 +395,10 @@ func (u *DatabricksUploader) Commit(ctx context.Context, tempKey, finalKey strin
 	return nil
 }
 
-// CommitStaged reads the locally staged file and atomically PUTs it to the
-// final path, then removes the local temp file.
+// CommitStaged streams the locally staged file to the final path, then removes
+// the local temp file.
 func (u *DatabricksUploader) CommitStaged(ctx context.Context, tempKey, finalKey string) error {
-	body, err := os.ReadFile(u.localStagingPath(tempKey))
-	if err != nil {
-		return fmt.Errorf("databricks commit %s -> %s: %w", tempKey, finalKey, err)
-	}
-	if err := u.Put(ctx, finalKey, body); err != nil {
+	if err := u.putFile(ctx, finalKey, u.localStagingPath(tempKey)); err != nil {
 		return fmt.Errorf("databricks commit %s -> %s: %w", tempKey, finalKey, err)
 	}
 	_ = u.Abort(ctx, tempKey)
@@ -582,7 +621,12 @@ type Sink struct {
 	inflightBytes   int64
 	flushOnShutdown bool
 	journalPath     string
-	watermark       func() *int64
+	// Spool mode: rows are written to local Parquet chunks (spoolDir) until a
+	// batch flush stream-merges and streams them to the uploader.
+	spoolDir          string
+	spool             *spoolStore
+	pendingSpoolFiles []string
+	watermark         func() *int64
 	// flushMu serializes timer/size/shutdown flushes so two goroutines never
 	// submit the same buffer twice.
 	flushMu        sync.Mutex
@@ -647,6 +691,10 @@ type SinkConfig struct {
 	// JournalPath is the local batch journal used for crash recovery. When
 	// empty it defaults to <checkpoint path>.journal.
 	JournalPath string
+	// SpoolDir enables the disk-backed streaming Parquet mode. When set, rows
+	// are spooled to local Parquet chunks instead of being retained in memory
+	// for the entire flush interval.
+	SpoolDir string
 	// KumaPushURL mirrors Python's KUMA_PUSH_URL (push monitor heartbeat).
 	KumaPushURL string
 }
@@ -703,11 +751,15 @@ func NewSink(cfg SinkConfig) *Sink {
 		targetFileBytes: cfg.TargetFileBytes, maxFileBytes: cfg.MaxFileBytes,
 		maxBufferRecords: cfg.MaxBufferRecords, maxBufferBytes: cfg.MaxBufferBytes,
 		flushOnShutdown: cfg.FlushOnShutdown, journalPath: journalPath,
+		spoolDir:            cfg.SpoolDir,
 		maxBufferConfigured: maxBufferConfigured,
 		lastCheckpoint:      -1,
 		retryCh:             make(chan struct{}, 1),
 		retryBase:           time.Second,
 		retryMax:            30 * time.Second,
+	}
+	if s.spoolDir != "" {
+		s.spool = &spoolStore{entities: map[string]*spoolEntity{}}
 	}
 	if cfg.Checkpoint != nil {
 		if rec, err := cfg.Checkpoint.Load(cfg.CheckpointID); err == nil && rec != nil {
@@ -736,6 +788,9 @@ func (s *Sink) Start(ctx context.Context) error {
 				s.logger.Warn("storage.journal_recovery_failed", "error", err.Error())
 			}
 			s.notifyRetry()
+		}
+		if err := s.resetSpool(); err != nil && s.logger != nil {
+			s.logger.Warn("storage.spool_reset_failed", "error", err.Error())
 		}
 		go s.flushLoop(ctx)
 	})
@@ -780,7 +835,13 @@ func (s *Sink) sendEntity(ctx context.Context, topic string, rows []map[string]a
 			entity = e
 		}
 	}
-	layout, _ := parquetLayoutFor(entity) // unknown entities keep raw fallback
+	layout, layoutErr := parquetLayoutFor(entity) // unknown entities keep raw fallback
+	if s.spoolEnabled() {
+		if layoutErr != nil {
+			layout = nil
+		}
+		return s.sendEntitySpool(ctx, topic, entity, layout, rows)
+	}
 	f := &pendingFuture{done: make(chan struct{})}
 	s.mu.Lock()
 	buf := s.buffers[entity]
@@ -939,6 +1000,9 @@ func (s *Sink) flushLocked(ctx context.Context, opts flushOptions) error {
 
 // flushCommitLocked is the single commit path. Callers must hold s.flushMu.
 func (s *Sink) flushCommitLocked(ctx context.Context, opts flushOptions) error {
+	if s.spoolEnabled() {
+		return s.flushCommitSpoolLocked(ctx, opts)
+	}
 	dlog("flushall-enter", "only", opts.only)
 	// First finish any batch that failed at an earlier step (upload or
 	// checkpoint). This prevents overlapping batches from being committed
@@ -1206,6 +1270,21 @@ func (s *Sink) finishBatchLocked(ctx context.Context, batch *flushBatch) error {
 			if s.logger != nil {
 				s.logger.Debug("storage.staging", "entity", obj.Entity, "temp_key", obj.TempKey,
 					"rows", obj.Rows, "bytes", obj.bodyLen)
+			}
+			// Spool-mode objects are streamed directly to the local staging
+			// path during encoding, so body is nil; verify the staged file is
+			// present rather than loading the whole object into memory.
+			if obj.body == nil {
+				if ex, ok := s.uploader.(ObjectExister); ok {
+					ok, _, err := ex.Stat(ctx, obj.TempKey)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						return fmt.Errorf("staged object %s is missing", obj.TempKey)
+					}
+				}
+				continue
 			}
 			if err := au.Stage(ctx, obj.TempKey, obj.body); err != nil {
 				if s.logger != nil {
@@ -1596,30 +1675,35 @@ func (s *Sink) Snapshot() *SinkSnapshot {
 		TotalBufferedRows:      int64(s.totalBuffered),
 		EstimatedBufferedBytes: s.bufferedBytes,
 	}
-	entities := make([]EntityBufferSnapshot, 0, len(s.buffers))
-	for name, buf := range s.buffers {
-		if buf == nil || buf.count() == 0 {
-			continue
+	var entities []EntityBufferSnapshot
+	if s.spoolEnabled() {
+		entities = s.spoolSnapshotLocked()
+	} else {
+		entities = make([]EntityBufferSnapshot, 0, len(s.buffers))
+		for name, buf := range s.buffers {
+			if buf == nil || buf.count() == 0 {
+				continue
+			}
+			if buf.bytes == 0 {
+				buf.bytes = estimateBufferBytes(buf)
+			}
+			var firstPtr, lastPtr *int64
+			if buf.count() > 0 {
+				first := buf.first
+				last := buf.last
+				firstPtr = &first
+				lastPtr = &last
+			}
+			entities = append(entities, EntityBufferSnapshot{
+				Entity:         name,
+				BufferedRows:   int64(buf.count()),
+				EstimatedBytes: buf.bytes,
+				FirstCursor:    firstPtr,
+				LastCursor:     lastPtr,
+			})
 		}
-		if buf.bytes == 0 {
-			buf.bytes = estimateBufferBytes(buf)
-		}
-		var firstPtr, lastPtr *int64
-		if buf.count() > 0 {
-			first := buf.first
-			last := buf.last
-			firstPtr = &first
-			lastPtr = &last
-		}
-		entities = append(entities, EntityBufferSnapshot{
-			Entity:         name,
-			BufferedRows:   int64(buf.count()),
-			EstimatedBytes: buf.bytes,
-			FirstCursor:    firstPtr,
-			LastCursor:     lastPtr,
-		})
+		sort.Slice(entities, func(i, j int) bool { return entities[i].Entity < entities[j].Entity })
 	}
-	sort.Slice(entities, func(i, j int) bool { return entities[i].Entity < entities[j].Entity })
 	bufSnap.EntityCount = len(entities)
 	bufSnap.Entities = entities
 	s.mu.Unlock()
