@@ -229,9 +229,22 @@ func toString(v any) string {
 
 // HiveKey mirrors the Python object key layout (zero-padded 10 digits).
 func HiveKey(prefix, chainSlug, entity string, first, last int64, eventTime time.Time) string {
+	return HiveKeyFor(prefix, chainSlug, entity, first, last, eventTime, true)
+}
+
+// HiveKeyFor builds the Hive object key. When includeChain is false the
+// chain=<slug>/ level is omitted (used by network-scoped Databricks volumes
+// such as /Volumes/raw/blockchain/{chain}-{network}).
+func HiveKeyFor(prefix, chainSlug, entity string, first, last int64, eventTime time.Time, includeChain bool) string {
 	date := eventTime.UTC().Format("2006-01-02")
-	key := fmt.Sprintf("chain=%s/entity=%s/event_date=%s/part-%010d-%010d.parquet",
-		chainSlug, entity, date, first, last)
+	var key string
+	if includeChain {
+		key = fmt.Sprintf("chain=%s/entity=%s/event_date=%s/part-%010d-%010d.parquet",
+			chainSlug, entity, date, first, last)
+	} else {
+		key = fmt.Sprintf("entity=%s/event_date=%s/part-%010d-%010d.parquet",
+			entity, date, first, last)
+	}
 	if prefix != "" {
 		key = prefix + "/" + key
 	}

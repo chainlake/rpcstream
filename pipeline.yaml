@@ -128,11 +128,14 @@ databricks:
   host_env: DATABRICKS_HOST
   token_env: DATABRICKS_TOKEN
   catalog: raw
-  schema: ethereum
-  volume: landing
+  schema: blockchain
+  # Network-scoped volume: raw/blockchain/{chain name}-{network}.
+  volume: "{chain}-{network}"
+  # The volume already encodes the network, so omit the chain=<slug>/ Hive
+  # level; objects land directly at entity=<entity>/event_date=<date>/... .
+  include_chain_partition: false
   # No inner prefix: the catalog.schema.volume path already scopes the raw
-  # zone, so objects land directly under chain=<chain>-<network>/... .
-  # (Empty string is valid; keep a value here only to add an extra level.)
+  # zone. (Empty string is valid; keep a value here only to add an extra level.)
   prefix: ""
   flush:
     interval_seconds: 300

@@ -454,3 +454,76 @@ kafka: {connection: {bootstrap_servers: localhost:9092}, common: {topic_template
 		t.Fatalf("cursor got %v %v", rt2.StartCursor, rt2.EndCursor)
 	}
 }
+
+func TestResolverExpandsDatabricksNetworkVolumeTemplate(t *testing.T) {
+	t.Setenv("CHAIN_PROFILES_PATH", "/home/ubuntu/repos/rpcstream/internal/config/profiles/chain_profiles.yaml")
+	t.Setenv("SINK_TYPE", "databricks")
+	dir := t.TempDir()
+	p := filepath.Join(dir, "pipeline.yaml")
+	render := func(chainName, network string, includeChain string) string {
+		return `
+logLevel: info
+sink: databricks
+pipeline:
+  from: checkpoint
+chain:
+  name: ` + chainName + `
+  network: ` + network + `
+entities: [block, log]
+databricks:
+  catalog: raw
+  schema: blockchain
+  volume: "{chain}-{network}"
+` + includeChain + `
+  prefix: ""
+erpc: {project_id: main, base_url: http://localhost:4000, timeout_sec: 10, max_retries: 1, inflight: {max_inflight: 5}}
+kafka:
+  connection: {bootstrap_servers: localhost:9092}
+  common: {topic_template: "{namespace}.{kind}_{entity}"}
+  producer: {linger_ms: 5, batch_size: 16384}
+  streaming: {batch_size: 100, flush_interval_ms: 50, queue_maxsize: 400}
+  schemaRegistry: {enabled: false, type: avro, url: "http://localhost:30081"}
+  eos: {enabled: false}
+`
+	}
+	for _, tc := range []struct{ chain, network, wantVolume string }{
+		{"ethereum", "mainnet", "ethereum-mainnet"},
+		{"bsc", "mainnet", "bsc-mainnet"},
+	} {
+		if err := os.WriteFile(p, []byte(render(tc.chain, tc.network, "  include_chain_partition: false")), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		cfg, err := config.LoadPipelineConfig(p)
+		if err != nil {
+			t.Fatalf("load %s: %v", tc.chain, err)
+		}
+		rt, err := config.Resolve(cfg)
+		if err != nil {
+			t.Fatalf("resolve %s: %v", tc.chain, err)
+		}
+		if rt.Databricks == nil {
+			t.Fatalf("rt.Databricks nil")
+		}
+		if rt.Databricks.Catalog != "raw" || rt.Databricks.Schema != "blockchain" || rt.Databricks.Volume != tc.wantVolume {
+			t.Fatalf("target = %s/%s/%s, want raw/blockchain/%s", rt.Databricks.Catalog, rt.Databricks.Schema, rt.Databricks.Volume, tc.wantVolume)
+		}
+		if rt.Databricks.IncludeChainPartition == nil || *rt.Databricks.IncludeChainPartition {
+			t.Fatalf("include_chain_partition should be false")
+		}
+	}
+	// Omitted include_chain_partition keeps the legacy chain=<slug>/ level.
+	if err := os.WriteFile(p, []byte(render("ethereum", "mainnet", "")), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, err := config.LoadPipelineConfig(p)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	rt, err := config.Resolve(cfg)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if rt.Databricks.IncludeChainPartition == nil || !*rt.Databricks.IncludeChainPartition {
+		t.Fatalf("default include_chain_partition should be true")
+	}
+}

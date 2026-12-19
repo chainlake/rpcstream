@@ -81,6 +81,10 @@ type spoolGroupFiles struct {
 
 func (s *Sink) spoolEnabled() bool { return s.spoolDir != "" }
 
+func (s *Sink) hiveKey(entity string, first, last int64, eventTime time.Time) string {
+	return HiveKeyFor(s.prefix, s.chainSlug, entity, first, last, eventTime, !s.omitChainPartition)
+}
+
 // resetSpool clears transient spool files on startup. Any uncommitted spool
 // data is replayed from the last checkpoint; committed data was already
 // uploaded and checkpointed.
@@ -561,7 +565,7 @@ func (s *Sink) flushCommitSpoolLocked(ctx context.Context, opts flushOptions) er
 	moved := map[string]bool{}
 	for _, g := range groups {
 		for i, ch := range g.chunks {
-			key := HiveKey(s.prefix, s.chainSlug, g.entity, ch.first, ch.last, g.eventTime)
+			key := s.hiveKey(g.entity, ch.first, ch.last, g.eventTime)
 			if len(g.chunks) > 1 {
 				key = strings.TrimSuffix(key, ".parquet") + fmt.Sprintf("-p%03d.parquet", i)
 			}

@@ -251,6 +251,16 @@ func Resolve(cfg *PipelineConfig) (*RuntimeConfig, error) {
 	}
 	if sinkType == "databricks" {
 		db := cfg.Databricks
+		// Support chain/network templates in the target path, e.g.
+		// schema: blockchain, volume: "{chain}-{network}".
+		db.Catalog = expandDatabricksTemplate(db.Catalog, prof.ChainName, prof.Network)
+		db.Schema = expandDatabricksTemplate(db.Schema, prof.ChainName, prof.Network)
+		db.Volume = expandDatabricksTemplate(db.Volume, prof.ChainName, prof.Network)
+		db.Prefix = expandDatabricksTemplate(db.Prefix, prof.ChainName, prof.Network)
+		if db.IncludeChainPartition == nil {
+			v := true
+			db.IncludeChainPartition = &v
+		}
 		rt.Databricks = &db
 	}
 	rt.Flush = cfg.EffectiveFlush(sinkType)
@@ -351,6 +361,20 @@ func topicKindForEntity(chainType, entity string) string {
 		return "enriched"
 	}
 	return "raw"
+}
+
+func expandDatabricksTemplate(v, chainName, network string) string {
+	if v == "" {
+		return v
+	}
+	label := chainName + "-" + network
+	return strings.NewReplacer(
+		"{chain}", chainName,
+		"{chain_name}", chainName,
+		"{network}", network,
+		"{chain_network}", label,
+		"{network_label}", label,
+	).Replace(v)
 }
 
 func defaultNamespace(chain, network string) string {

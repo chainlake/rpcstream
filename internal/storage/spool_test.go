@@ -375,3 +375,48 @@ func TestDatabricksCommitStagedStreamsFile(t *testing.T) {
 		t.Fatalf("staging file should be removed after commit")
 	}
 }
+
+func TestSpoolOmitsChainPartitionForNetworkVolume(t *testing.T) {
+	dir := t.TempDir()
+	up := newSpoolFake(filepath.Join(dir, "staging"))
+	store := checkpoint.NewFileStore(filepath.Join(dir, "checkpoint.json"))
+	s := NewSink(SinkConfig{
+		Name: "databricks", Uploader: up, ChainSlug: "ethereum-mainnet", Prefix: "",
+		OmitChainPartition: true,
+		Checkpoint:         store, CheckpointID: testID(),
+		CheckpointKey: "_checkpoint/checkpoint.json",
+		JournalPath:   filepath.Join(dir, "checkpoint.json.journal"),
+		SpoolDir:      filepath.Join(dir, "spool"),
+		FlushInterval: 0, TargetFileBytes: 1 << 30, MaxFileBytes: 512 << 20, MaxBufferBytes: 1 << 30,
+		FlushOnShutdown: true, FlushOnShutdownSet: true,
+	})
+	s.SetTopics(map[string]string{"t.block": "block", "t.log": "log"})
+	s.SetSystemTopics("cp", "st")
+	var wm int64 = 1
+	s.SetWatermarkSource(func() *int64 { return &wm })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if _, err := s.Send(ctx, "t.log", []map[string]any{logRow(1, "layout")}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := s.FlushAll(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	keys := up.dataKeys()
+	if len(keys) != 1 {
+		t.Fatalf("data keys = %v", keys)
+	}
+	if !strings.HasPrefix(keys[0], "entity=log/event_date=") || strings.Contains(keys[0], "chain=") {
+		t.Fatalf("network-volume key = %q, want entity=... without chain= prefix", keys[0])
+	}
+	if !strings.HasSuffix(keys[0], "part-0000000001-0000000001.parquet") {
+		t.Fatalf("key range suffix = %q", keys[0])
+	}
+	ck, ok := up.final["_checkpoint/checkpoint.json"]
+	if !ok || !strings.Contains(string(ck), `"cursor":1`) {
+		t.Fatalf("checkpoint mirror missing/invalid: %q", ck)
+	}
+}

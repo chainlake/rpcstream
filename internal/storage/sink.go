@@ -623,10 +623,11 @@ type Sink struct {
 	journalPath     string
 	// Spool mode: rows are written to local Parquet chunks (spoolDir) until a
 	// batch flush stream-merges and streams them to the uploader.
-	spoolDir          string
-	spool             *spoolStore
-	pendingSpoolFiles []string
-	watermark         func() *int64
+	spoolDir           string
+	spool              *spoolStore
+	pendingSpoolFiles  []string
+	omitChainPartition bool
+	watermark          func() *int64
 	// flushMu serializes timer/size/shutdown flushes so two goroutines never
 	// submit the same buffer twice.
 	flushMu        sync.Mutex
@@ -695,6 +696,9 @@ type SinkConfig struct {
 	// are spooled to local Parquet chunks instead of being retained in memory
 	// for the entire flush interval.
 	SpoolDir string
+	// OmitChainPartition drops the chain=<slug>/ level from Hive object keys.
+	// Network-scoped Databricks volumes already encode the chain/network.
+	OmitChainPartition bool
 	// KumaPushURL mirrors Python's KUMA_PUSH_URL (push monitor heartbeat).
 	KumaPushURL string
 }
@@ -752,6 +756,7 @@ func NewSink(cfg SinkConfig) *Sink {
 		maxBufferRecords: cfg.MaxBufferRecords, maxBufferBytes: cfg.MaxBufferBytes,
 		flushOnShutdown: cfg.FlushOnShutdown, journalPath: journalPath,
 		spoolDir:            cfg.SpoolDir,
+		omitChainPartition:  cfg.OmitChainPartition,
 		maxBufferConfigured: maxBufferConfigured,
 		lastCheckpoint:      -1,
 		retryCh:             make(chan struct{}, 1),
@@ -1107,7 +1112,7 @@ func (s *Sink) flushCommitLocked(ctx context.Context, opts flushOptions) error {
 	}
 	appendChunks := func(entity string, since time.Time, chunks []encodedChunk) {
 		for i, chunk := range chunks {
-			key := HiveKey(s.prefix, s.chainSlug, entity, chunk.first, chunk.last, since)
+			key := s.hiveKey(entity, chunk.first, chunk.last, since)
 			if len(chunks) > 1 {
 				key = strings.TrimSuffix(key, ".parquet") + fmt.Sprintf("-p%03d.parquet", i)
 			}

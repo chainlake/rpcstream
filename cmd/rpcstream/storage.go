@@ -79,6 +79,9 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 		}
 	} else {
 		c := cfg.Databricks
+		if rt.Databricks != nil {
+			c = *rt.Databricks
+		}
 		host := firstEnv(c.HostEnv, c.Host)
 		token := os.Getenv(c.TokenEnv)
 		if host == "" || token == "" {
@@ -98,6 +101,7 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 		// The uploader's baseDir already contains databricks.prefix; keep the
 		// object key relative so the prefix is not applied twice.
 		scfg.Prefix = ""
+		scfg.OmitChainPartition = c.IncludeChainPartition != nil && !*c.IncludeChainPartition
 		scfg.Checkpoint = store
 		scfg.CheckpointKey = "_checkpoint/checkpoint.json"
 	}

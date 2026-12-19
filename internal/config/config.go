@@ -217,18 +217,19 @@ type S3Config struct {
 }
 
 type DatabricksConfig struct {
-	Host             string      `yaml:"host"`
-	HostEnv          string      `yaml:"host_env"`
-	TokenEnv         string      `yaml:"token_env"`
-	Catalog          string      `yaml:"catalog"`
-	Schema           string      `yaml:"schema"`
-	Volume           string      `yaml:"volume"`
-	Prefix           string      `yaml:"prefix"`
-	FlushMaxBlocks   int         `yaml:"flush_max_blocks"`
-	FlushIntervalSec float64     `yaml:"flush_interval_sec"`
-	FlushMaxRows     int         `yaml:"flush_max_rows"`
-	Flush            FlushConfig `yaml:"flush"`
-	CheckpointPath   string      `yaml:"checkpoint_path"`
+	Host                  string      `yaml:"host"`
+	HostEnv               string      `yaml:"host_env"`
+	TokenEnv              string      `yaml:"token_env"`
+	Catalog               string      `yaml:"catalog"`
+	Schema                string      `yaml:"schema"`
+	Volume                string      `yaml:"volume"`
+	Prefix                string      `yaml:"prefix"`
+	IncludeChainPartition *bool       `yaml:"include_chain_partition"`
+	FlushMaxBlocks        int         `yaml:"flush_max_blocks"`
+	FlushIntervalSec      float64     `yaml:"flush_interval_sec"`
+	FlushMaxRows          int         `yaml:"flush_max_rows"`
+	Flush                 FlushConfig `yaml:"flush"`
+	CheckpointPath        string      `yaml:"checkpoint_path"`
 }
 
 type TrackerConfig struct {
