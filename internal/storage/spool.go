@@ -53,12 +53,13 @@ func (e spoolEntry) eventTime() time.Time {
 }
 
 type spoolEntity struct {
-	entries []spoolEntry
-	rows    int64
-	bytes   int64
-	first   int64
-	last    int64
-	has     bool
+	entries   []spoolEntry
+	rows      int64
+	bytes     int64
+	fileBytes int64
+	first     int64
+	last      int64
+	has       bool
 }
 
 type spoolStore struct {
@@ -142,6 +143,7 @@ func (s *Sink) addSpoolEntryLocked(entity string, en spoolEntry) {
 	se.entries = append(se.entries, en)
 	se.rows += en.rows
 	se.bytes += en.estBytes
+	se.fileBytes += en.fileBytes
 	if !se.has {
 		se.first = en.cursor
 		se.last = en.cursor
@@ -161,12 +163,14 @@ func (s *Sink) addSpoolEntryLocked(entity string, en spoolEntry) {
 func (s *Sink) recomputeSpoolEntity(se *spoolEntity) {
 	se.rows = 0
 	se.bytes = 0
+	se.fileBytes = 0
 	se.first = 0
 	se.last = 0
 	se.has = false
 	for _, en := range se.entries {
 		se.rows += en.rows
 		se.bytes += en.estBytes
+		se.fileBytes += en.fileBytes
 		if !se.has {
 			se.first = en.cursor
 			se.last = en.cursor
@@ -303,13 +307,19 @@ func (s *Sink) sendEntitySpool(ctx context.Context, topic, entity string, layout
 }
 
 func (s *Sink) shouldFlushSpoolLocked() bool {
-	if s.targetFileBytes > 0 && s.bufferedBytes >= s.targetFileBytes {
-		return true
+	// Size trigger is per-entity actual written bytes (the compressed local
+	// Parquet spool files), not the pre-compression row estimate. In disk
+	// spool mode memory is already bounded by the writer row-group size, so
+	// max_buffer_bytes_mb is intentionally not used as a trigger here.
+	if s.targetFileBytes > 0 && s.spool != nil {
+		for _, se := range s.spool.entities {
+			if se.rows > 0 && se.fileBytes >= s.targetFileBytes {
+				return true
+			}
+		}
 	}
-	if s.maxBufferBytes > 0 && s.bufferedBytes >= s.maxBufferBytes {
-		return true
-	}
-	if s.maxBufferRecords > 0 && s.totalBuffered >= s.maxBufferRecords {
+	// Optional safety/legacy triggers only when explicitly configured.
+	if s.maxBufferConfigured && s.maxBufferRecords > 0 && s.totalBuffered >= s.maxBufferRecords {
 		return true
 	}
 	if s.flushMaxRows > 0 && s.totalBuffered >= s.flushMaxRows {
@@ -433,6 +443,7 @@ func (s *Sink) flushCommitSpoolLocked(ctx context.Context, opts flushOptions) er
 		s.pendingSpoolFiles = nil
 		s.pending = nil
 		s.setInflightBytes(0)
+		s.notifyFlushTimerReset()
 	}
 	if s.pending == nil && s.journalPath != "" {
 		if _, err := os.Stat(s.journalPath); err == nil {
@@ -634,50 +645,17 @@ func (s *Sink) flushCommitSpoolLocked(ctx context.Context, opts flushOptions) er
 	}
 	deleteSpoolFiles(donePaths)
 	s.setInflightBytes(0)
+	s.notifyFlushTimerReset()
 	return nil
 }
 
-func encodeSpoolGroupToTempFiles(spoolDir string, layout *parquetLayout, entries []spoolEntry, targetBytes, maxBytes int64) ([]spoolChunkFile, error) {
+func encodeSpoolGroupToTempFiles(spoolDir string, layout *parquetLayout, entries []spoolEntry, _ int64, maxBytes int64) ([]spoolChunkFile, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
-	if maxBytes <= 0 || len(entries) == 1 {
-		return encodeSpoolRangeToTempFiles(spoolDir, layout, entries, maxBytes)
-	}
-	if targetBytes <= 0 {
-		targetBytes = maxBytes
-	}
-	if targetBytes > maxBytes {
-		targetBytes = maxBytes
-	}
-	target := targetBytes * 3 / 4
-	if target < 1 {
-		target = 1
-	}
-	var groups [][]spoolEntry
-	start := 0
-	var est int64
-	for i, en := range entries {
-		if i > start && est+en.estBytes > target {
-			groups = append(groups, entries[start:i])
-			start = i
-			est = 0
-		}
-		est += en.estBytes
-	}
-	if start < len(entries) {
-		groups = append(groups, entries[start:])
-	}
-	var out []spoolChunkFile
-	for _, g := range groups {
-		chunks, err := encodeSpoolRangeToTempFiles(spoolDir, layout, g, maxBytes)
-		if err != nil {
-			deleteSpoolFiles(chunkTempPaths(out))
-			return nil, err
-		}
-		out = append(out, chunks...)
-	}
-	return out, nil
+	// The target size is enforced by the per-entity flush trigger; stream the
+	// group into one file and only split when the hard max_bytes cap is hit.
+	return encodeSpoolRangeToTempFiles(spoolDir, layout, entries, maxBytes)
 }
 
 func encodeSpoolRangeToTempFiles(spoolDir string, layout *parquetLayout, entries []spoolEntry, maxBytes int64) ([]spoolChunkFile, error) {

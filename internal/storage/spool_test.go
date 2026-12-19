@@ -420,3 +420,68 @@ func TestSpoolOmitsChainPartitionForNetworkVolume(t *testing.T) {
 		t.Fatalf("checkpoint mirror missing/invalid: %q", ck)
 	}
 }
+
+func TestSpoolFlushPolicyUsesPerEntityActualBytes(t *testing.T) {
+	// 1) Estimated bytes / max_buffer_bytes must not trigger in spool mode.
+	dir := t.TempDir()
+	up := newSpoolFake(filepath.Join(dir, "staging"))
+	store := checkpoint.NewFileStore(filepath.Join(dir, "checkpoint.json"))
+	s := NewSink(SinkConfig{
+		Name: "databricks", Uploader: up, ChainSlug: "ethereum-mainnet", Prefix: "",
+		Checkpoint: store, CheckpointID: testID(),
+		CheckpointKey: "_checkpoint/checkpoint.json",
+		JournalPath:   filepath.Join(dir, "checkpoint.json.journal"),
+		SpoolDir:      filepath.Join(dir, "spool"),
+		FlushInterval: 0, TargetFileBytes: 1 << 30, MaxFileBytes: 1024 << 20, MaxBufferBytes: 1,
+		FlushOnShutdown: true, FlushOnShutdownSet: true,
+	})
+	s.SetTopics(map[string]string{"t.log": "log"})
+	var wm int64 = 1
+	s.SetWatermarkSource(func() *int64 { return &wm })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if _, err := s.Send(ctx, "t.log", []map[string]any{logRow(1, "policy")}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if snap := s.Snapshot(); snap.Flush.SuccessfulFlushBatches != 0 || snap.Buffer.TotalBufferedRows != 1 {
+		t.Fatalf("estimated/max_buffer_bytes must not trigger spool flush: %+v", snap)
+	}
+	if !strings.Contains(s.Snapshot().Policy.ActiveTriggerPolicy, "per_entity_file_bytes") {
+		t.Fatalf("active policy = %q", s.Snapshot().Policy.ActiveTriggerPolicy)
+	}
+
+	// 2) Reaching the per-entity actual Parquet byte target triggers flush in
+	// Send even before any explicit FlushAll call.
+	dir2 := t.TempDir()
+	up2 := newSpoolFake(filepath.Join(dir2, "staging"))
+	store2 := checkpoint.NewFileStore(filepath.Join(dir2, "checkpoint.json"))
+	s2 := NewSink(SinkConfig{
+		Name: "databricks", Uploader: up2, ChainSlug: "ethereum-mainnet", Prefix: "",
+		Checkpoint: store2, CheckpointID: testID(),
+		CheckpointKey: "_checkpoint/checkpoint.json",
+		JournalPath:   filepath.Join(dir2, "checkpoint.json.journal"),
+		SpoolDir:      filepath.Join(dir2, "spool"),
+		FlushInterval: 0, TargetFileBytes: 1, MaxFileBytes: 1024 << 20, MaxBufferBytes: 1 << 30,
+		FlushOnShutdown: true, FlushOnShutdownSet: true,
+	})
+	s2.SetTopics(map[string]string{"t.log": "log"})
+	var wm2 int64 = 1
+	s2.SetWatermarkSource(func() *int64 { return &wm2 })
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	if err := s2.Start(ctx2); err != nil {
+		t.Fatalf("start2: %v", err)
+	}
+	if _, err := s2.Send(ctx2, "t.log", []map[string]any{logRow(1, "hit")}); err != nil {
+		t.Fatalf("send2: %v", err)
+	}
+	if snap := s2.Snapshot(); snap.Flush.SuccessfulFlushBatches != 1 || snap.Buffer.TotalBufferedRows != 0 {
+		t.Fatalf("per-entity byte target should trigger flush: %+v", snap)
+	}
+	if keys := up2.dataKeys(); len(keys) != 1 || decodeRowCount(t, up2.final[keys[0]]) != 1 {
+		t.Fatalf("flushed data = %v", keys)
+	}
+}

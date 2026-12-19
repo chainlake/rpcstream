@@ -648,9 +648,10 @@ type Sink struct {
 	retryPending bool
 	flushStats   sinkFlushStats
 
-	retryCh   chan struct{}
-	retryBase time.Duration
-	retryMax  time.Duration
+	retryCh      chan struct{}
+	flushResetCh chan struct{}
+	retryBase    time.Duration
+	retryMax     time.Duration
 }
 
 // Logger is the minimal interface for debug logging (mirrors internal/logger).
@@ -760,6 +761,7 @@ func NewSink(cfg SinkConfig) *Sink {
 		maxBufferConfigured: maxBufferConfigured,
 		lastCheckpoint:      -1,
 		retryCh:             make(chan struct{}, 1),
+		flushResetCh:        make(chan struct{}, 1),
 		retryBase:           time.Second,
 		retryMax:            30 * time.Second,
 	}
@@ -1627,6 +1629,19 @@ func (s *Sink) notifyRetry() {
 	}
 }
 
+// notifyFlushTimerReset restarts the periodic flush interval after a size- or
+// retry-triggered flush, so the next time-based flush is a full interval later
+// ("target-file-size or interval, whichever fires first").
+func (s *Sink) notifyFlushTimerReset() {
+	if s.flushResetCh == nil {
+		return
+	}
+	select {
+	case s.flushResetCh <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Sink) recordFlushBatch(objects, rows int, bytes int64, first, last int64, dur time.Duration) {
 	now := time.Now().UTC()
 	s.statsMu.Lock()
@@ -1643,6 +1658,28 @@ func (s *Sink) recordFlushBatch(objects, rows int, bytes int64, first, last int6
 }
 
 func (s *Sink) activeTriggerPolicy() string {
+	if s.spoolEnabled() {
+		var parts []string
+		if s.flushInterval > 0 {
+			parts = append(parts, "time_interval")
+		}
+		if s.targetFileBytes > 0 {
+			parts = append(parts, "per_entity_file_bytes")
+		}
+		if s.maxBufferConfigured && s.maxBufferRecords > 0 {
+			parts = append(parts, "max_buffer_records")
+		}
+		if s.flushMaxRows > 0 {
+			parts = append(parts, "max_rows")
+		}
+		if s.flushMaxBlock > 0 {
+			parts = append(parts, "max_blocks")
+		}
+		if len(parts) == 0 {
+			return "none"
+		}
+		return strings.Join(parts, "+")
+	}
 	var parts []string
 	if s.flushInterval > 0 {
 		parts = append(parts, "time_interval")
@@ -1777,6 +1814,19 @@ func (s *Sink) flushLoop(ctx context.Context) {
 		defer flushTimer.Stop()
 		flushC = flushTimer.C
 	}
+	resetFlushTimer := func() {
+		if flushTimer == nil {
+			return
+		}
+		if !flushTimer.Stop() {
+			select {
+			case <-flushTimer.C:
+			default:
+			}
+		}
+		flushTimer.Reset(s.flushInterval)
+		flushC = flushTimer.C
+	}
 	retryBase := s.retryBase
 	if retryBase <= 0 {
 		retryBase = time.Second
@@ -1846,10 +1896,11 @@ func (s *Sink) flushLoop(ctx context.Context) {
 			return
 		case <-flushC:
 			dlog("flushloop-tick")
-			if flushTimer != nil {
-				flushTimer.Reset(s.flushInterval)
-			}
+			resetFlushTimer()
 			attempt()
+		case <-s.flushResetCh:
+			dlog("flushloop-reset")
+			resetFlushTimer()
 		case <-s.retryCh:
 			// A flush failed outside this loop (Send/timer/checkpoint). If a
 			// retry timer is already pending, keep its current backoff.
