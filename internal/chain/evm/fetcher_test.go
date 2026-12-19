@@ -232,3 +232,54 @@ func TestFetcherAllEntities(t *testing.T) {
 		t.Fatalf("calls %v", calls)
 	}
 }
+
+func TestFetcherDecodesTokenTransferWhenRequested(t *testing.T) {
+	fromTopic := "0x000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	toTopic := "0x000000000000000000000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var result any
+		switch req["method"] {
+		case "eth_getBlockByNumber":
+			result = blockJSON(16)
+		case "eth_getBlockReceipts":
+			result = []any{
+				map[string]any{
+					"transactionHash": "0x1", "transactionIndex": "0x0", "blockNumber": "0x10", "blockHash": "0xabc",
+					"gasUsed": "0x5208", "cumulativeGasUsed": "0x5208", "status": "0x1", "effectiveGasPrice": "0x1", "type": "0x2",
+					"logs": []any{map[string]any{
+						"address": "0xtoken", "topic0": "ignored",
+						"topics":      []any{evm.TransferTopic, fromTopic, toTopic},
+						"data":        "0x00000000000000000000000000000000000000000000000000000000000001f4",
+						"blockNumber": "0x10", "blockHash": "0xabc", "transactionHash": "0x1", "logIndex": "0x0", "transactionIndex": "0x0",
+					}},
+				},
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "result": result, "id": req["id"]})
+	}))
+	defer srv.Close()
+	sched := newTestScheduler(t, srv.URL)
+
+	bundle, _, err := evm.Fetch(context.Background(), sched, 16, []string{"block", "log", "token_transfer"})
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	xfers := bundle["token_transfer"]
+	if len(xfers) != 1 {
+		t.Fatalf("token_transfer rows = %d, want 1", len(xfers))
+	}
+	if xfers[0]["transfer_type"] != "erc20" || xfers[0]["amount"] != "500" {
+		t.Fatalf("token_transfer = %v", xfers[0])
+	}
+
+	noTok, _, err := evm.Fetch(context.Background(), sched, 16, []string{"block", "log"})
+	if err != nil {
+		t.Fatalf("fetch log-only: %v", err)
+	}
+	if len(noTok["token_transfer"]) != 0 {
+		t.Fatalf("token_transfer must not be generated when not requested: %v", noTok["token_transfer"])
+	}
+}

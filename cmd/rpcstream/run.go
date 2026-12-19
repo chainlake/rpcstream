@@ -74,6 +74,25 @@ type wired struct {
 	sink   sink.Interface
 }
 
+// fetchEntities returns the deduplicated union of internal (RPC-fetch) entities
+// and requested sink entities. Derived entities such as token_transfer are not
+// fetched over RPC, but the EVM fetcher must still see them so it decodes them
+// from logs.
+func fetchEntities(internal, requested []string) []string {
+	seen := make(map[string]bool, len(internal)+len(requested))
+	out := make([]string, 0, len(internal)+len(requested))
+	for _, list := range [][]string{internal, requested} {
+		for _, e := range list {
+			e = strings.ToLower(strings.TrimSpace(e))
+			if e != "" && !seen[e] {
+				seen[e] = true
+				out = append(out, e)
+			}
+		}
+	}
+	return out
+}
+
 // wireRunner builds scheduler + watermark (+checkpoint resume) + runner.
 func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.PipelineConfig, log logIface, sched *rpc.Scheduler) (*wired, error) {
 	id := watermark.Identity{
@@ -167,7 +186,7 @@ func wireRunner(ctx context.Context, rt *config.RuntimeConfig, cfg *config.Pipel
 	for e, t := range rt.Topics.Main {
 		topics[e] = t
 	}
-	fetch, err := chain.ForChain(rt.ChainType, sched, rt.Internal)
+	fetch, err := chain.ForChain(rt.ChainType, sched, fetchEntities(rt.Internal, rt.Entities))
 	if err != nil {
 		return nil, err
 	}

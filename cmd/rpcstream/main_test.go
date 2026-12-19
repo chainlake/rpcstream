@@ -234,3 +234,24 @@ func TestSchedulerFromRTMapsFields(t *testing.T) {
 }
 
 func intPtr(n int) *int { return &n }
+
+func TestFetchEntitiesIncludesDerivedTokenTransfer(t *testing.T) {
+	internal := []string{"block", "log", "receipt", "transaction"}
+	requested := []string{"block", "transaction", "token_transfer", "log"}
+
+	got := fetchEntities(internal, requested)
+	want := []string{"block", "log", "receipt", "transaction", "token_transfer"}
+	if len(got) != len(want) {
+		t.Fatalf("fetchEntities = %v, want %v", got, want)
+	}
+	for _, e := range want {
+		if !containsStr(got, e) {
+			t.Fatalf("fetchEntities %v missing %q", got, e)
+		}
+	}
+
+	without := fetchEntities([]string{"block", "log", "receipt"}, []string{"block", "log"})
+	if containsStr(without, "token_transfer") {
+		t.Fatalf("token_transfer must not be added unless requested: %v", without)
+	}
+}
