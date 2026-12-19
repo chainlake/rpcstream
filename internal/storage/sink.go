@@ -650,6 +650,7 @@ type Sink struct {
 
 	retryCh      chan struct{}
 	flushResetCh chan struct{}
+	asyncFlushCh chan struct{}
 	retryBase    time.Duration
 	retryMax     time.Duration
 }
@@ -762,6 +763,7 @@ func NewSink(cfg SinkConfig) *Sink {
 		lastCheckpoint:      -1,
 		retryCh:             make(chan struct{}, 1),
 		flushResetCh:        make(chan struct{}, 1),
+		asyncFlushCh:        make(chan struct{}, 1),
 		retryBase:           time.Second,
 		retryMax:            30 * time.Second,
 	}
@@ -1642,6 +1644,18 @@ func (s *Sink) notifyFlushTimerReset() {
 	}
 }
 
+// requestAsyncFlush schedules a spool flush on the flush loop without blocking
+// the ingestion goroutine while Parquet merge/upload runs.
+func (s *Sink) requestAsyncFlush() {
+	if s.asyncFlushCh == nil {
+		return
+	}
+	select {
+	case s.asyncFlushCh <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Sink) recordFlushBatch(objects, rows int, bytes int64, first, last int64, dur time.Duration) {
 	now := time.Now().UTC()
 	s.statsMu.Lock()
@@ -1869,7 +1883,13 @@ func (s *Sink) flushLoop(ctx context.Context) {
 		// Background timeout so a periodic/retry commit is not aborted
 		// mid-upload when the process receives SIGTERM; Close() also performs
 		// the final flush explicitly.
-		fctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		timeout := 120 * time.Second
+		if s.spoolEnabled() {
+			// Spool batches can contain up to ~1GB of encoded Parquet across
+			// entities; allow enough time for streamed uploads.
+			timeout = 600 * time.Second
+		}
+		fctx, cancel := context.WithTimeout(context.Background(), timeout)
 		err := s.FlushAll(fctx)
 		cancel()
 		if err != nil {
@@ -1901,6 +1921,9 @@ func (s *Sink) flushLoop(ctx context.Context) {
 		case <-s.flushResetCh:
 			dlog("flushloop-reset")
 			resetFlushTimer()
+		case <-s.asyncFlushCh:
+			dlog("flushloop-now")
+			attempt()
 		case <-s.retryCh:
 			// A flush failed outside this loop (Send/timer/checkpoint). If a
 			// retry timer is already pending, keep its current backoff.

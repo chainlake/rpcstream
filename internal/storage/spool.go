@@ -299,9 +299,9 @@ func (s *Sink) sendEntitySpool(ctx context.Context, topic, entity string, layout
 
 	close(f.done)
 	if shouldFlush {
-		if err := s.FlushAll(ctx); err != nil && s.logger != nil {
-			s.logger.Warn("storage.size_flush_failed", "error", err.Error())
-		}
+		// Merge + upload can take a while for large batches; run it on the
+		// flush loop so ingestion keeps spooling new cursors in parallel.
+		s.requestAsyncFlush()
 	}
 	return f, nil
 }

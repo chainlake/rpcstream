@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/chainlake/rpcstream/internal/checkpoint"
 )
@@ -478,6 +479,10 @@ func TestSpoolFlushPolicyUsesPerEntityActualBytes(t *testing.T) {
 	if _, err := s2.Send(ctx2, "t.log", []map[string]any{logRow(1, "hit")}); err != nil {
 		t.Fatalf("send2: %v", err)
 	}
+	waitFor(t, 2*time.Second, func() bool {
+		snap := s2.Snapshot()
+		return snap.Flush.SuccessfulFlushBatches == 1 && snap.Buffer.TotalBufferedRows == 0
+	}, "per-entity byte target async flush")
 	if snap := s2.Snapshot(); snap.Flush.SuccessfulFlushBatches != 1 || snap.Buffer.TotalBufferedRows != 0 {
 		t.Fatalf("per-entity byte target should trigger flush: %+v", snap)
 	}
