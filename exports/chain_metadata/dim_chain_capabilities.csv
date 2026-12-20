@@ -1,0 +1,14 @@
+chain_uid,chain_name,reorg_handling,parallelizable,ordering_required
+aptos:mainnet,aptos,false,false,false
+avax:cchain,avalanche,true,true,true
+btc:mainnet,bitcoin,false,false,false
+cosmos:cosmoshub-4,cosmoshub,false,false,false
+evm:1,ethereum,true,true,true
+evm:10,optimism,true,true,true
+evm:137,polygon,true,true,true
+evm:42161,arbitrum,true,true,true
+evm:56,bsc,true,true,true
+evm:8453,base,true,true,true
+near:mainnet,near,false,false,false
+sol:mainnet,solana,false,false,false
+sui:mainnet,sui,false,false,false

@@ -1,360 +1,596 @@
-version: "2.0"
+schema_version: 3
+config_version: 1
 
 chains:
 
 # =========================
-# EVM CHAINS
+# EVM L1 CHAINS
 # =========================
 
-  - id: evm:1
-    meta:
-      chain_uid: evm:1
+  - chain_uid: evm:1
+
+    identity:
+      chain_id: "1"
       chain_name: ethereum
       chain_full_name: Ethereum Mainnet
-      chain_type: evm
-      chain_category: evm
       network: mainnet
-      ecosystem: eth
+      ecosystem: ethereum
+
+    execution:
+      vm_family: evm
+      architecture: l1
+      rollup_type: null
+      settlement_chain_uid: null
 
     data:
       primary_unit: block
       unit_model: linear
       cursor_type: integer
 
-      interval_seconds: 12
+      timing:
+        target_interval_seconds: 12
 
       entities:
-        - block
-        - transaction
-        - log
-        - receipt
-        - trace
+        supported:
+          - block
+          - transaction
+          - log
+          - receipt
+          - trace
+          - token_transfer
 
     consensus:
-      finality: probabilistic
-      finality_blocks: 12
-      reorg_supported: true
+      model: proof_of_stake
+
+      finality:
+        model: deterministic
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: false
+
+    capabilities:
+      reorg_handling: true
+      parallelizable: true
+      ordering_required: true
 
 
-  - id: evm:56
-    meta:
-      chain_uid: evm:56
+  - chain_uid: evm:56
+
+    identity:
+      chain_id: "56"
       chain_name: bsc
       chain_full_name: Binance Smart Chain
-      chain_type: evm
-      chain_category: evm
       network: mainnet
       ecosystem: bnb
 
+    execution:
+      vm_family: evm
+      architecture: l1
+      rollup_type: null
+      settlement_chain_uid: null
+
     data:
       primary_unit: block
       unit_model: linear
       cursor_type: integer
-      interval_seconds: 0.45
+
+      timing:
+        target_interval_seconds: 0.45
 
       entities:
-        - block
-        - transaction
-        - log
-        - receipt
-        - trace
+        supported:
+          - block
+          - transaction
+          - log
+          - receipt
+          - trace
+          - token_transfer
 
     consensus:
-      finality: probabilistic
-      finality_blocks: 15
-      reorg_supported: true
+      model: proof_of_staked_authority
+
+      finality:
+        model: probabilistic
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: false
+
+    capabilities:
+      reorg_handling: true
+      parallelizable: true
+      ordering_required: true
 
 
-  - id: evm:137
-    meta:
-      chain_uid: evm:137
+  - chain_uid: evm:137
+
+    identity:
+      chain_id: "137"
       chain_name: polygon
       chain_full_name: Polygon Mainnet
-      chain_type: evm
-      chain_category: evm
       network: mainnet
       ecosystem: polygon
 
+    execution:
+      vm_family: evm
+      architecture: sidechain
+      rollup_type: null
+      settlement_chain_uid: null
+
     data:
       primary_unit: block
       unit_model: linear
       cursor_type: integer
-      interval_seconds: 2.0
+
+      timing:
+        target_interval_seconds: 2.0
 
       entities:
-        - block
-        - transaction
-        - log
-        - receipt
-        - trace
+        supported:
+          - block
+          - transaction
+          - log
+          - receipt
+          - trace
+          - token_transfer
 
     consensus:
-      finality: probabilistic
-      finality_blocks: 256
-      reorg_supported: true
+      model: proof_of_stake
 
-    execution:
+      finality:
+        model: probabilistic
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: false
+
+    capabilities:
+      reorg_handling: true
       parallelizable: true
-      ordering_required: false
+      ordering_required: true
+
 
 # =========================
-# L2 / ROLLUPS
+# EVM L2 / ROLLUP CHAINS
 # =========================
 
-  - id: evm:42161
-    meta:
-      chain_uid: evm:42161
+  - chain_uid: evm:42161
+
+    identity:
+      chain_id: "42161"
       chain_name: arbitrum
       chain_full_name: Arbitrum One
-      chain_type: evm
-      chain_category: l2
       network: mainnet
       ecosystem: arbitrum
 
+    execution:
+      vm_family: evm
+      architecture: l2_rollup
+      rollup_type: optimistic
+      settlement_chain_uid: evm:1
+
     data:
       primary_unit: block
       unit_model: linear
       cursor_type: integer
-      interval_seconds: 0.25
+
+      timing:
+        target_interval_seconds: 0.25
 
       entities:
-        - block
-        - transaction
-        - log
-        - receipt
-        - trace
-        - l1_batch
+        supported:
+          - block
+          - transaction
+          - log
+          - receipt
+          - trace
+          - token_transfer
 
     consensus:
-      finality: optimistic
-      finality_blocks: 1
-      reorg_supported: false
+      model: optimistic_rollup
+
+      finality:
+        model: staged
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: true
+
+    capabilities:
+      reorg_handling: true
+      parallelizable: true
+      ordering_required: true
 
 
-  - id: evm:10
-    meta:
-      chain_uid: evm:10
+  - chain_uid: evm:10
+
+    identity:
+      chain_id: "10"
       chain_name: optimism
       chain_full_name: Optimism Mainnet
-      chain_type: evm
-      chain_category: l2
       network: mainnet
       ecosystem: optimism
 
+    execution:
+      vm_family: evm
+      architecture: l2_rollup
+      rollup_type: optimistic
+      settlement_chain_uid: evm:1
+
     data:
       primary_unit: block
       unit_model: linear
       cursor_type: integer
-      interval_seconds: 2.0
+
+      timing:
+        target_interval_seconds: 2.0
 
       entities:
-        - block
-        - transaction
-        - log
-        - receipt
-        - trace
-        - l1_batch
+        supported:
+          - block
+          - transaction
+          - log
+          - receipt
+          - trace
+          - token_transfer
 
     consensus:
-      finality: optimistic
-      finality_blocks: 1
-      reorg_supported: false
+      model: optimistic_rollup
 
-  
+      finality:
+        model: staged
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: true
+
+    capabilities:
+      reorg_handling: true
+      parallelizable: true
+      ordering_required: true
+
+
+  - chain_uid: evm:8453
+
+    identity:
+      chain_id: "8453"
+      chain_name: base
+      chain_full_name: Base Mainnet
+      network: mainnet
+      ecosystem: ethereum
+
+    execution:
+      vm_family: evm
+      architecture: l2_rollup
+      rollup_type: optimistic
+      settlement_chain_uid: evm:1
+
+    data:
+      primary_unit: block
+      unit_model: linear
+      cursor_type: integer
+
+      timing:
+        target_interval_seconds: 2.0
+
+      entities:
+        supported:
+          - block
+          - transaction
+          - log
+          - receipt
+          - trace
+          - token_transfer
+
+    consensus:
+      model: optimistic_rollup
+
+      finality:
+        model: staged
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: true
+
+    capabilities:
+      reorg_handling: true
+      parallelizable: true
+      ordering_required: true
+
+
 # =========================
 # NON-EVM CHAINS
 # =========================
-  - id: sol:mainnet
-    meta:
-      chain_uid: sol:mainnet
+
+  - chain_uid: sol:mainnet
+
+    identity:
+      chain_id: null
       chain_name: solana
       chain_full_name: Solana Mainnet
-      chain_type: solana
-      chain_category: non-evm
       network: mainnet
       ecosystem: solana
+
+    execution:
+      vm_family: svm
+      architecture: l1
+      rollup_type: null
+      settlement_chain_uid: null
 
     data:
       primary_unit: slot
       unit_model: sparse
       cursor_type: integer
-      interval_seconds: 0.45
 
+      timing:
+        target_interval_seconds: 0.45
+
+      # No production Solana fetcher/parser is implemented in RPCStream yet.
       entities:
-        - slot
-        - transaction
-        - account
-        - instruction
-        - log
+        supported: []
 
     consensus:
-      finality: fast
-      finality_blocks: 32
-      reorg_supported: false
+      model: proof_of_stake
+
+      finality:
+        model: deterministic
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: false
+
+    capabilities:
+      reorg_handling: false
+      parallelizable: false
+      ordering_required: false
 
 
-  - id: sui:mainnet
-    meta:
-      chain_uid: sui:mainnet
+  - chain_uid: sui:mainnet
+
+    identity:
+      chain_id: null
       chain_name: sui
       chain_full_name: Sui Mainnet
-      chain_type: sui
-      chain_category: non-evm
       network: mainnet
       ecosystem: sui
+
+    execution:
+      vm_family: move_vm
+      architecture: l1
+      rollup_type: null
+      settlement_chain_uid: null
 
     data:
       primary_unit: checkpoint
       unit_model: linear
       cursor_type: integer
-      interval_seconds: 1.0
 
+      timing:
+        target_interval_seconds: 1.0
+
+      # Sui currently has request-builder stubs only; no production fetchers/parsers.
       entities:
-        - checkpoint
-        - transaction
-        - object
-        - event
+        supported: []
 
     consensus:
-      finality: deterministic
-      finality_blocks: 1
-      reorg_supported: false
+      model: proof_of_stake
+
+      finality:
+        model: deterministic
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: false
+
+    capabilities:
+      reorg_handling: false
+      parallelizable: false
+      ordering_required: false
 
 
-  - id: aptos:mainnet
-    meta:
-      chain_uid: aptos:mainnet
+  - chain_uid: aptos:mainnet
+
+    identity:
+      chain_id: null
       chain_name: aptos
       chain_full_name: Aptos Mainnet
-      chain_type: aptos
-      chain_category: non-evm
       network: mainnet
       ecosystem: aptos
+
+    execution:
+      vm_family: move_vm
+      architecture: l1
+      rollup_type: null
+      settlement_chain_uid: null
 
     data:
       primary_unit: version
       unit_model: linear
       cursor_type: integer
-      interval_seconds: 0.2
 
+      timing:
+        target_interval_seconds: 0.2
+
+      # No production Aptos fetcher/parser is implemented in RPCStream yet.
       entities:
-        - version
-        - transaction
-        - event
-        - write_set
+        supported: []
 
     consensus:
-      finality: deterministic
-      finality_blocks: 1
-      reorg_supported: false
+      model: proof_of_stake
+
+      finality:
+        model: deterministic
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: false
+
+    capabilities:
+      reorg_handling: false
+      parallelizable: false
+      ordering_required: false
 
 
-  - id: btc:mainnet
-    meta:
-      chain_uid: btc:mainnet
+  - chain_uid: btc:mainnet
+
+    identity:
+      chain_id: null
       chain_name: bitcoin
       chain_full_name: Bitcoin Mainnet
-      chain_type: utxo
-      chain_category: non-evm
       network: mainnet
-      ecosystem: btc
+      ecosystem: bitcoin
+
+    execution:
+      vm_family: utxo
+      architecture: l1
+      rollup_type: null
+      settlement_chain_uid: null
 
     data:
       primary_unit: block
       unit_model: linear
       cursor_type: integer
-      interval_seconds: 600
 
+      timing:
+        target_interval_seconds: 600
+
+      # No production Bitcoin fetcher/parser is implemented in RPCStream yet.
       entities:
-        - block
-        - transaction
-        - input
-        - output
+        supported: []
 
     consensus:
-      finality: probabilistic
-      finality_blocks: 6
-      reorg_supported: true
+      model: proof_of_work
+
+      finality:
+        model: probabilistic
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: false
+
+    capabilities:
+      reorg_handling: false
+      parallelizable: false
+      ordering_required: false
 
 
-  - id: cosmos:hub
-    meta:
-      chain_uid: cosmos:cosmoshub-4
+  - chain_uid: cosmos:cosmoshub-4
+
+    identity:
+      chain_id: "cosmoshub-4"
       chain_name: cosmoshub
       chain_full_name: Cosmos Hub
-      chain_type: cosmos
-      chain_category: non-evm
       network: mainnet
       ecosystem: cosmos
+
+    execution:
+      vm_family: cosmos_vm
+      architecture: appchain
+      rollup_type: null
+      settlement_chain_uid: null
 
     data:
       primary_unit: block
       unit_model: linear
       cursor_type: string
-      interval_seconds: 6
 
+      timing:
+        target_interval_seconds: 6
+
+      # No production Cosmos Hub fetcher/parser is implemented in RPCStream yet.
       entities:
-        - block
-        - transaction
-        - event
+        supported: []
 
     consensus:
-      finality: deterministic
-      finality_blocks: 1
-      reorg_supported: false
+      model: delegated_proof_of_stake
+
+      finality:
+        model: deterministic
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: false
+
+    capabilities:
+      reorg_handling: false
+      parallelizable: false
+      ordering_required: false
 
 
-  - id: near:mainnet
-    meta:
-      chain_uid: near:mainnet
+  - chain_uid: near:mainnet
+
+    identity:
+      chain_id: null
       chain_name: near
       chain_full_name: Near Protocol
-      chain_type: near
-      chain_category: non-evm
       network: mainnet
       ecosystem: near
 
+    execution:
+      vm_family: near_vm
+      architecture: l1
+      rollup_type: null
+      settlement_chain_uid: null
+
     data:
       primary_unit: block
-      unit_model: hierarchical
+      unit_model: linear
       cursor_type: integer
-      interval_seconds: 1.2
 
+      timing:
+        target_interval_seconds: 1.2
+
+      # No production NEAR fetcher/parser is implemented in RPCStream yet.
       entities:
-        - block
-        - shard
-        - transaction
-        - receipt
+        supported: []
 
     consensus:
-      finality: fast
-      finality_blocks: 2
-      reorg_supported: false
+      model: proof_of_stake
+
+      finality:
+        model: deterministic
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: false
+
+    capabilities:
+      reorg_handling: false
+      parallelizable: false
+      ordering_required: false
 
 
-  - id: avax:cchain
-    meta:
-      chain_uid: avax:cchain
+  - chain_uid: avax:cchain
+
+    identity:
+      chain_id: "43114"
       chain_name: avalanche
       chain_full_name: Avalanche C-Chain
-      chain_type: evm
-      chain_category: evm
       network: mainnet
       ecosystem: avalanche
 
+    execution:
+      vm_family: evm
+      architecture: independent_l1
+      rollup_type: null
+      settlement_chain_uid: null
+
     data:
       primary_unit: block
-      unit_model: dag
+      unit_model: linear
       cursor_type: integer
-      interval_seconds: 2.0
+
+      timing:
+        target_interval_seconds: 2.0
 
       entities:
-        - block
-        - transaction
-        - log
-        - receipt
+        supported:
+          - block
+          - transaction
+          - log
+          - receipt
+          - trace
+          - token_transfer
 
     consensus:
-      finality: fast
-      finality_blocks: 1
-      reorg_supported: false
+      model: proof_of_stake
+
+      finality:
+        model: probabilistic
+        safe_confirmation_depth: null
+        finalized_confirmation_depth: null
+        l1_settlement_required: false
+
+    capabilities:
+      reorg_handling: true
+      parallelizable: true
+      ordering_required: true

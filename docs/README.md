@@ -37,6 +37,7 @@ rpcstream dlq retry
 rpcstream dlq replay --entity trace --status pending --stage processor --max-records 5
 rpcstream config validate
 rpcstream config print
+rpcstream profiles export-csv --input internal/config/profiles/chain_profiles.yaml --output-dir exports/chain_metadata
 ```
 
 Semantics:
@@ -77,6 +78,9 @@ Semantics:
   Adaptive RPC concurrency and scheduler design
 - [pipeline.md](pipeline.md)
   Pipeline config and EVM entity model
+- [chain_profiles.md](chain_profiles.md)
+  Canonical V3 chain profile schema, validation rules, Go CSV metadata exporter,
+  and Strata/dbt Seeds integration
 - [parquet_microbatch.md](parquet_microbatch.md)
   Parquet S3 / Databricks Volume micro-batch design, crash-recovery commit
   protocol, failure matrix, and Docker E2E testing

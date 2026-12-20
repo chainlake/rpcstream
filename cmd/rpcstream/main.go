@@ -49,6 +49,7 @@ rpcstream --from chainhead (ignore history), rpcstream --from N --to M (backfill
 
 	root.AddCommand(configValidateCmd())
 	root.AddCommand(configPrintCmd())
+	root.AddCommand(profilesCmd())
 	root.AddCommand(planCmd())
 	root.AddCommand(runCmd())
 	root.AddCommand(runBackfillCmd())

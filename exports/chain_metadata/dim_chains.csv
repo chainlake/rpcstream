@@ -1,0 +1,14 @@
+chain_uid,chain_id,chain_name,chain_full_name,network,ecosystem,vm_family,architecture,rollup_type,settlement_chain_uid,primary_unit,unit_model,cursor_type,target_interval_seconds,consensus_model,finality_model,l1_settlement_required
+aptos:mainnet,,aptos,Aptos Mainnet,mainnet,aptos,move_vm,l1,,,version,linear,integer,0.2,proof_of_stake,deterministic,false
+avax:cchain,43114,avalanche,Avalanche C-Chain,mainnet,avalanche,evm,independent_l1,,,block,linear,integer,2,proof_of_stake,probabilistic,false
+btc:mainnet,,bitcoin,Bitcoin Mainnet,mainnet,bitcoin,utxo,l1,,,block,linear,integer,600,proof_of_work,probabilistic,false
+cosmos:cosmoshub-4,cosmoshub-4,cosmoshub,Cosmos Hub,mainnet,cosmos,cosmos_vm,appchain,,,block,linear,string,6,delegated_proof_of_stake,deterministic,false
+evm:1,1,ethereum,Ethereum Mainnet,mainnet,ethereum,evm,l1,,,block,linear,integer,12,proof_of_stake,deterministic,false
+evm:10,10,optimism,Optimism Mainnet,mainnet,optimism,evm,l2_rollup,optimistic,evm:1,block,linear,integer,2,optimistic_rollup,staged,true
+evm:137,137,polygon,Polygon Mainnet,mainnet,polygon,evm,sidechain,,,block,linear,integer,2,proof_of_stake,probabilistic,false
+evm:42161,42161,arbitrum,Arbitrum One,mainnet,arbitrum,evm,l2_rollup,optimistic,evm:1,block,linear,integer,0.25,optimistic_rollup,staged,true
+evm:56,56,bsc,Binance Smart Chain,mainnet,bnb,evm,l1,,,block,linear,integer,0.45,proof_of_staked_authority,probabilistic,false
+evm:8453,8453,base,Base Mainnet,mainnet,ethereum,evm,l2_rollup,optimistic,evm:1,block,linear,integer,2,optimistic_rollup,staged,true
+near:mainnet,,near,Near Protocol,mainnet,near,near_vm,l1,,,block,linear,integer,1.2,proof_of_stake,deterministic,false
+sol:mainnet,,solana,Solana Mainnet,mainnet,solana,svm,l1,,,slot,sparse,integer,0.45,proof_of_stake,deterministic,false
+sui:mainnet,,sui,Sui Mainnet,mainnet,sui,move_vm,l1,,,checkpoint,linear,integer,1,proof_of_stake,deterministic,false

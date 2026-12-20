@@ -68,7 +68,32 @@ func TestBufferBudgetConcurrentSendBoundedAndDrains(t *testing.T) {
 	s.SetWatermarkSource(func() *int64 { return &cur })
 
 	var wg sync.WaitGroup
-	for i := range rows {
+	// Trigger the first flush with a small sequential prime batch, then launch
+	// the remaining senders while the uploader is blocked so the buffer budget
+	// wait path is exercised deterministically. (Launching all senders at once
+	// can put every row into the first detached batch.)
+	const firstBatch = 4
+	primeRows := firstBatch
+	if primeRows > len(rows) {
+		primeRows = len(rows)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < primeRows; i++ {
+			if _, err := s.Send(context.Background(), "t.log", []map[string]any{rows[i]}); err != nil {
+				t.Errorf("Send failed: %v", err)
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-up.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flush never reached uploader")
+	}
+	for i := primeRows; i < len(rows); i++ {
 		wg.Add(1)
 		go func(row map[string]any) {
 			defer wg.Done()
@@ -76,12 +101,6 @@ func TestBufferBudgetConcurrentSendBoundedAndDrains(t *testing.T) {
 				t.Errorf("Send failed: %v", err)
 			}
 		}(rows[i])
-	}
-
-	select {
-	case <-up.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("flush never reached uploader")
 	}
 	// Let concurrent senders hit the budget and exercise the wait path. The
 	// first flush is intentionally held in Put while others append/block.

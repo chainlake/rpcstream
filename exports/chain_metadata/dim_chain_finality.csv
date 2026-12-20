@@ -1,0 +1,14 @@
+chain_uid,chain_name,consensus_model,finality_model,safe_confirmation_depth,finalized_confirmation_depth,l1_settlement_required,settlement_chain_uid
+aptos:mainnet,aptos,proof_of_stake,deterministic,,,false,
+avax:cchain,avalanche,proof_of_stake,probabilistic,,,false,
+btc:mainnet,bitcoin,proof_of_work,probabilistic,,,false,
+cosmos:cosmoshub-4,cosmoshub,delegated_proof_of_stake,deterministic,,,false,
+evm:1,ethereum,proof_of_stake,deterministic,,,false,
+evm:10,optimism,optimistic_rollup,staged,,,true,evm:1
+evm:137,polygon,proof_of_stake,probabilistic,,,false,
+evm:42161,arbitrum,optimistic_rollup,staged,,,true,evm:1
+evm:56,bsc,proof_of_staked_authority,probabilistic,,,false,
+evm:8453,base,optimistic_rollup,staged,,,true,evm:1
+near:mainnet,near,proof_of_stake,deterministic,,,false,
+sol:mainnet,solana,proof_of_stake,deterministic,,,false,
+sui:mainnet,sui,proof_of_stake,deterministic,,,false,
