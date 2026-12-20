@@ -60,7 +60,7 @@ func TestBufferBudgetConcurrentSendBoundedAndDrains(t *testing.T) {
 	s := NewSink(SinkConfig{
 		Name: "parquet_s3", Uploader: up, ChainSlug: "c", Prefix: "raw",
 		FlushInterval: 0, FlushMaxRows: 0, MaxFileBytes: 64 << 20,
-		MaxTotalRows: 1_000_000, MaxBufferRecords: 1_000_000,
+		MaxTotalRows: 1_000_000, MaxBufferRecords: 1_000_000, ChainUID: "evm:1",
 		TargetFileBytes: 1 << 30, MaxBufferBytes: budgetBytes,
 	})
 	s.SetTopics(map[string]string{"t.log": "log"})
@@ -165,7 +165,7 @@ func TestBufferBudgetWaitHonorsContextCancellation(t *testing.T) {
 	rowSize := estimateRowBytes(row)
 	s := NewSink(SinkConfig{
 		Name: "parquet_s3", Uploader: up, ChainSlug: "c", Prefix: "raw",
-		FlushInterval: 0, MaxFileBytes: 64 << 20, MaxTotalRows: 1_000_000,
+		FlushInterval: 0, MaxFileBytes: 64 << 20, MaxTotalRows: 1_000_000, ChainUID: "evm:1",
 		MaxBufferRecords: 1_000_000, TargetFileBytes: 1 << 30,
 		MaxBufferBytes: 2 * rowSize,
 	})
@@ -335,12 +335,13 @@ func TestCompactEncodingSupportsAllEntitySchemas(t *testing.T) {
 				row[f.Name] = "v"
 			}
 		}
+		row["chain_uid"] = "evm:1"
 		layout, buf, err := compactBufferFor(entity, []map[string]any{row})
 		if err != nil {
 			t.Fatalf("%s: %v", entity, err)
 		}
-		if len(layout.fields) != len(schema.Fields) {
-			t.Fatalf("%s layout fields = %d, want %d", entity, len(layout.fields), len(schema.Fields))
+		if len(layout.fields) != len(schema.Fields)+1 {
+			t.Fatalf("%s layout fields = %d, want %d", entity, len(layout.fields), len(schema.Fields)+1)
 		}
 		compactBody, err := encodeCompactRows(layout, buf, []int{0})
 		if err != nil {

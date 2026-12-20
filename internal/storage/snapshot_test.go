@@ -14,6 +14,7 @@ func TestSinkSnapshotBufferingAndFlushCounters(t *testing.T) {
 	up := &fakeUploader{}
 	s := NewSink(SinkConfig{
 		Name: "parquet_s3", Uploader: up, ChainSlug: "bsc-mainnet", Prefix: "raw",
+		ChainUID:        "evm:1",
 		FlushInterval:   5 * time.Second,
 		TargetFileBytes: 64 << 20,
 		MaxFileBytes:    128 << 20,
@@ -102,7 +103,7 @@ func TestSinkSnapshotFailureIsNotCountedAsSuccess(t *testing.T) {
 	}
 	s := NewSink(SinkConfig{
 		Name: "parquet_s3", Uploader: up, ChainSlug: "c", Prefix: "raw",
-		FlushInterval: 10 * time.Second,
+		FlushInterval: 10 * time.Second, ChainUID: "evm:1",
 	})
 	s.SetTopics(map[string]string{"t.block": "block", "t.log": "log"})
 	_, _ = s.Send(context.Background(), "t.block", []map[string]any{blockRow(1), blockRow(2)})
@@ -161,7 +162,7 @@ func TestSinkSnapshotConcurrentSendAndFlush(t *testing.T) {
 	up := &fakeUploader{}
 	s := NewSink(SinkConfig{
 		Name: "parquet_s3", Uploader: up, ChainSlug: "c", Prefix: "raw",
-		FlushInterval: 0,
+		FlushInterval: 0, ChainUID: "evm:1",
 	})
 	s.SetTopics(map[string]string{"t.block": "block", "t.log": "log"})
 

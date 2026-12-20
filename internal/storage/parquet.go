@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,34 +24,56 @@ import (
 	"github.com/chainlake/rpcstream/internal/kafka"
 )
 
+const chainUIDField = "chain_uid"
+
+var businessEntitySet = func() map[string]bool {
+	m := map[string]bool{}
+	for entity := range kafka.EVMEntitySchemas() {
+		m[entity] = true
+	}
+	return m
+}()
+
+func isBusinessEntity(entity string) bool { return businessEntitySet[entity] }
+
 // Column order follows adapters/evm/schema.py via kafka entity schemas.
-// schemaFor resolves entity schemas (EVM + dlq system entity).
+// schemaFor resolves entity schemas (EVM + dlq system entity). Business Parquet
+// entities additionally carry a stable chain_uid column; Kafka Avro schemas in
+// internal/kafka are intentionally not changed.
 func schemaFor(entity string) (*parquet.Schema, []kafka.Field, error) {
 	e, ok := kafka.EVMEntitySchemas()[entity]
+	business := ok
 	if !ok && entity == "_dlq" {
 		e, ok = kafka.DLQSchema(), true
 	}
 	if !ok {
 		return nil, nil, fmt.Errorf("unknown entity %q", entity)
 	}
+	fields := append([]kafka.Field(nil), e.Fields...)
 	group := parquet.Group{}
-	for _, f := range e.Fields {
-		var leaf parquet.Node
-		switch {
-		case f.Repeated && f.Scalar == "int64":
-			leaf = parquet.Repeated(parquet.Leaf(parquet.Int64Type))
-		case f.Repeated:
-			leaf = parquet.Repeated(parquet.String())
-		case f.Scalar == "int64":
-			leaf = parquet.Optional(parquet.Leaf(parquet.Int64Type))
-		case f.Scalar == "bool":
-			leaf = parquet.Optional(parquet.Leaf(parquet.BooleanType))
-		default:
-			leaf = parquet.Optional(parquet.String())
-		}
-		group[f.Name] = leaf
+	for _, f := range fields {
+		group[f.Name] = parquetNodeForField(f)
 	}
-	return parquet.NewSchema("rpcstream_"+entity, group), e.Fields, nil
+	if business {
+		group[chainUIDField] = parquet.Optional(parquet.String())
+		fields = append(fields, kafka.Field{Name: chainUIDField, Scalar: "string"})
+	}
+	return parquet.NewSchema("rpcstream_"+entity, group), fields, nil
+}
+
+func parquetNodeForField(f kafka.Field) parquet.Node {
+	switch {
+	case f.Repeated && f.Scalar == "int64":
+		return parquet.Repeated(parquet.Leaf(parquet.Int64Type))
+	case f.Repeated:
+		return parquet.Repeated(parquet.String())
+	case f.Scalar == "int64":
+		return parquet.Optional(parquet.Leaf(parquet.Int64Type))
+	case f.Scalar == "bool":
+		return parquet.Optional(parquet.Leaf(parquet.BooleanType))
+	default:
+		return parquet.Optional(parquet.String())
+	}
 }
 
 // parquetField is one schema column in ascending column-index order.
@@ -65,9 +88,10 @@ type parquetField struct {
 // for one entity so encoding does not rebuild the schema or re-sort values on
 // every row.
 type parquetLayout struct {
-	entity string
-	schema *parquet.Schema
-	fields []parquetField
+	entity        string
+	schema        *parquet.Schema
+	fields        []parquetField
+	chainUIDIndex int // index into fields; -1 for system entities without chain_uid
 }
 
 var parquetLayoutCache sync.Map // map[string]*parquetLayout
@@ -92,9 +116,41 @@ func parquetLayoutFor(entity string) (*parquetLayout, error) {
 		})
 	}
 	sort.SliceStable(lf, func(i, j int) bool { return lf[i].Column < lf[j].Column })
-	layout := &parquetLayout{entity: entity, schema: schema, fields: lf}
+	chainUIDIndex := -1
+	for i, f := range lf {
+		if f.Name == chainUIDField {
+			chainUIDIndex = i
+			break
+		}
+	}
+	layout := &parquetLayout{entity: entity, schema: schema, fields: lf, chainUIDIndex: chainUIDIndex}
 	actual, _ := parquetLayoutCache.LoadOrStore(entity, layout)
 	return actual.(*parquetLayout), nil
+}
+
+// ValidateChainUIDValue enforces non-empty chain_uid for business entities.
+func validateChainUIDValue(entity, value string) error {
+	if !isBusinessEntity(entity) {
+		return nil
+	}
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("parquet %s: chain_uid is required for business entities", entity)
+	}
+	return nil
+}
+
+func validateCompactChainUID(layout *parquetLayout, values []any) error {
+	if layout == nil || layout.chainUIDIndex < 0 {
+		return nil
+	}
+	if layout.chainUIDIndex >= len(values) {
+		return fmt.Errorf("parquet %s: chain_uid column missing", layout.entity)
+	}
+	v, ok := values[layout.chainUIDIndex].(string)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fmt.Errorf("parquet %s: chain_uid is required for business entities", layout.entity)
+	}
+	return nil
 }
 
 // EncodeRows encodes rows to Parquet + Snappy bytes. Missing/extra keys are
@@ -112,6 +168,12 @@ func EncodeRows(entity string, rows []map[string]any) ([]byte, error) {
 	rowBuf := make([]parquet.Row, 1)
 	defer clear(scratch)
 	for _, row := range rows {
+		if isBusinessEntity(entity) {
+			v, _ := row[chainUIDField].(string)
+			if err := validateChainUIDValue(entity, v); err != nil {
+				return nil, err
+			}
+		}
 		scratch = appendMapRowValues(scratch[:0], layout, row)
 		rowBuf[0] = scratch
 		if _, err := w.WriteRows(rowBuf); err != nil {

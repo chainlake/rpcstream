@@ -27,7 +27,7 @@ func TestMaxTotalRowsBoundsMemory(t *testing.T) {
 	s := NewSink(SinkConfig{
 		Name: "parquet_s3", Uploader: up, ChainSlug: "c", Prefix: "raw",
 		FlushMaxRows: 500_000, FlushMaxBlock: 10_000, FlushInterval: 0,
-		MaxTotalRows: 100, // cap at 100 rows across all entities
+		MaxTotalRows: 100, ChainUID: "evm:1", // cap at 100 rows across all entities
 	})
 	s.SetTopics(map[string]string{"t.block": "block", "t.log": "log"})
 	mk := func(n int64) map[string]any {
@@ -67,7 +67,7 @@ func TestFlushResetsTotalBuffered(t *testing.T) {
 	up := &fakeUp2{}
 	s := NewSink(SinkConfig{
 		Name: "x", Uploader: up, ChainSlug: "c", Prefix: "raw",
-		FlushMaxRows: 1000, FlushMaxBlock: 10_000, FlushInterval: 0, MaxTotalRows: 50_000,
+		FlushMaxRows: 1000, FlushMaxBlock: 10_000, FlushInterval: 0, MaxTotalRows: 50_000, ChainUID: "evm:1",
 	})
 	s.SetTopics(map[string]string{"t.block": "block"})
 	row := map[string]any{"type": "x", "block_number": int64(1), "number": int64(1), "hash": "0x1", "id": "a1"}

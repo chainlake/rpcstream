@@ -104,12 +104,28 @@ A micro-batch is triggered by any of the following (`internal/storage/sink.go`):
 
 - **Parquet + Snappy**: `EncodeRows` writes with
   `parquet.NewWriter(..., parquet.Compression(&parquet.Snappy))`; every column chunk uses `SNAPPY`.
+  Business entity schemas add the `chain_uid` string column while preserving all existing entity
+  columns and types.
 - The Hive layout is unchanged:
 
 ```
 {prefix}/chain=<chain>-<network>/entity=<entity>/event_date=<YYYY-MM-DD>/part-<first>-<last>.parquet
 ```
 
+- **`chain_uid` row identity**: every business Parquet entity (`block`, `transaction`, `log`,
+  `receipt`, `trace`, `token_transfer`) carries a non-null string column `chain_uid` resolved from
+  the active V3 chain profile (`runtime.ChainUID`, for example `evm:1`, `evm:56`, `evm:8453`).
+  The storage sink stamps it at the shared `Send` boundary before buffering/spooling, so compact
+  buffers, spool Parquet chunks, retries, backfills, reorg replays, and both the S3 and Databricks
+  Volume sinks preserve the same value. Missing runtime UID fails startup validation (and a
+  missing/blank row value fails encoding) instead of emitting null/ambiguous data. Kafka Avro
+  schemas and the `_dlq` system schema are unchanged.
+- **Directory partitions are organizational, not row identity**: `chain=<slug>/entity=.../
+  event_date=...` path segments remain useful for Hive-style file pruning and organization, but
+  they are not the authoritative cross-chain row key (and network-scoped Databricks volumes may
+  omit the `chain=` level). Downstream models should join facts and chain metadata using the
+  row-level `chain_uid` column (available in chain metadata seeds `/ exports`; RPCStream itself
+  has no dbt/Strata dependency).
 - Rows are first grouped by `event_date` derived from `block_timestamp` (fallback: buffer start
   time), so the partition does not change when a flush crosses midnight.
 - Rows are stably sorted by cursor before encoding, so replaying the same range produces the same

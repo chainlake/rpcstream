@@ -20,12 +20,12 @@ func TestParquetRoundtrip(t *testing.T) {
 			"transaction_index": int64(1), "block_hash": "0xb", "block_number": int64(16),
 			"block_timestamp": int64(1700000000), "address": "0xtoken", "data": "0x",
 			"topics": []string{"0xa", "0xb"}, "removed": false,
-			"id": "log_0xt_0", "ingest_timestamp": int64(1700000001)},
+			"id": "log_0xt_0", "ingest_timestamp": int64(1700000001), "chain_uid": "evm:1"},
 		{"type": "log", "log_index": int64(1), "transaction_hash": "0xt",
 			"transaction_index": int64(1), "block_hash": "0xb", "block_number": int64(16),
 			"block_timestamp": int64(1700000000), "address": "0xtoken", "data": "0x",
 			"topics": []string{}, "removed": true,
-			"id": "log_0xt_1", "ingest_timestamp": int64(1700000002)},
+			"id": "log_0xt_1", "ingest_timestamp": int64(1700000002), "chain_uid": "evm:1"},
 	}
 	raw, err := EncodeRows("log", rows)
 	if err != nil {
@@ -53,10 +53,15 @@ func TestParquetRoundtrip(t *testing.T) {
 		t.Fatalf("decoded rows = %d, want 2", len(back))
 	}
 	// topics is a repeated column: first row has 2 values, second is null.
+	topicsLeaf, ok := r.Schema().Lookup("topics")
+	if !ok {
+		t.Fatalf("topics column missing from schema")
+	}
+	topicsCol := int(topicsLeaf.ColumnIndex)
 	counts := map[string]int{}
 	for _, row := range back {
 		for _, v := range row {
-			if v.Column() == 9 && v.Kind() == parquet.ByteArray {
+			if v.Column() == topicsCol && v.Kind() == parquet.ByteArray {
 				counts[string(v.ByteArray())]++
 			}
 		}
@@ -69,7 +74,7 @@ func TestParquetRoundtrip(t *testing.T) {
 func TestParquetUsesSnappyCompression(t *testing.T) {
 	rows := []map[string]any{
 		{"type": "block", "number": int64(1), "block_number": int64(1), "hash": "0xabc",
-			"id": "block_1", "block_timestamp": int64(1700000000), "ingest_timestamp": int64(1700000001)},
+			"id": "block_1", "block_timestamp": int64(1700000000), "ingest_timestamp": int64(1700000001), "chain_uid": "evm:1"},
 	}
 	raw, err := EncodeRows("block", rows)
 	if err != nil {

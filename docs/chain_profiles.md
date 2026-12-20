@@ -110,6 +110,11 @@ Runtime-facing `ChainProfile` fields are mapped as:
 | `Network` | `identity.network` |
 | `IntervalSeconds` | `data.timing.target_interval_seconds` |
 
+The active `RuntimeConfig.ChainUID` is also injected into every business entity row as the
+non-null Parquet column `chain_uid` (see `docs/parquet_microbatch.md`). Downstream tables should
+join on that row-level `chain_uid`; Hive directory partitions remain for organization/pruning and
+are not the authoritative cross-chain identity.
+
 Existing behavior is preserved for `DefaultChainProfilesPath()`,
 `CHAIN_PROFILES_PATH`, `GetChainProfile()`, `ResolveChainConfig()`, duplicate
 detection, caching, and chain UID/type mismatch validation.

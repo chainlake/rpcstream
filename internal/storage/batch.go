@@ -296,6 +296,9 @@ func encodeCompactRows(layout *parquetLayout, buf *entityBuffer, indices []int) 
 	for _, idx := range indices {
 		start := idx * width
 		values := buf.vals[start : start+width]
+		if err := validateCompactChainUID(layout, values); err != nil {
+			return nil, err
+		}
 		scratch = appendCompactRowValues(scratch[:0], layout, values)
 		rowBuf[0] = scratch
 		if _, err := w.WriteRows(rowBuf); err != nil {

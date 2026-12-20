@@ -34,7 +34,7 @@ func TestCompactBufferEncodingMatchesMapEncoding(t *testing.T) {
 		{"log", []map[string]any{
 			logRow(2, "abc"),
 			{"type": "log", "block_number": int64(1), "topics": []any{"0xa", nil, "0xb"},
-				"removed": true, "id": "log_1", "block_timestamp": int64(1767000001)},
+				"removed": true, "id": "log_1", "block_timestamp": int64(1767000001), "chain_uid": "evm:1"},
 			logRow(3, ""),
 		}},
 	} {
@@ -182,7 +182,7 @@ func TestBufferBudgetBackpressureIncludesInflightFlush(t *testing.T) {
 	s := NewSink(SinkConfig{
 		Name: "parquet_s3", Uploader: up, ChainSlug: "c", Prefix: "raw",
 		FlushInterval: 0, FlushMaxRows: 0, MaxFileBytes: 64 << 20, MaxTotalRows: 1_000_000,
-		MaxBufferRecords: 1_000_000, TargetFileBytes: 1 << 30,
+		ChainUID: "evm:1", MaxBufferRecords: 1_000_000, TargetFileBytes: 1 << 30,
 		MaxBufferBytes: 2 * estimateRowBytes(logRow(1, "abc")),
 	})
 	s.SetTopics(map[string]string{"t.log": "log"})
@@ -281,7 +281,7 @@ func TestCompactFlushFailureRetainsDataForRetry(t *testing.T) {
 	up.failCommit = func(temp, final string) error { return errors.New("temporary outage") }
 	s := NewSink(SinkConfig{
 		Name: "parquet_s3", Uploader: up, ChainSlug: "c", Prefix: "raw",
-		FlushInterval: 0, MaxFileBytes: 64 << 20, MaxTotalRows: 1_000_000, MaxBufferRecords: 1_000_000,
+		ChainUID: "evm:1", FlushInterval: 0, MaxFileBytes: 64 << 20, MaxTotalRows: 1_000_000, MaxBufferRecords: 1_000_000,
 	})
 	s.SetTopics(map[string]string{"t.log": "log"})
 	if _, err := s.Send(context.Background(), "t.log", []map[string]any{logRow(1, "x"), logRow(2, "y")}); err != nil {

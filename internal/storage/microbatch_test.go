@@ -143,6 +143,7 @@ func blockRow(n int64) map[string]any {
 		"type": "block", "number": n, "block_number": n,
 		"hash": fmt.Sprintf("0x%x", n), "id": fmt.Sprintf("block_%d", n),
 		"block_timestamp": int64(1767000000 + n), "ingest_timestamp": int64(1),
+		"chain_uid": "evm:1",
 	}
 }
 
@@ -153,6 +154,7 @@ func logRow(n int64, salt string) map[string]any {
 		"block_number": n, "block_timestamp": int64(1767000000 + n),
 		"address": "0xaddr", "data": salt, "topics": []string{"0xa"},
 		"removed": false, "id": fmt.Sprintf("log_%d_%s", n, salt), "ingest_timestamp": int64(1),
+		"chain_uid": "evm:1",
 	}
 }
 

@@ -21,10 +21,18 @@ func buildStorageSink(ctx context.Context, rt *config.RuntimeConfig, cfg *config
 	if rt.SinkType != "parquet_s3" && rt.SinkType != "databricks" {
 		return nil, fmt.Errorf("unknown storage sink %q", rt.SinkType)
 	}
+	chainUID := strings.TrimSpace(rt.ChainUID)
+	if chainUID == "" {
+		return nil, fmt.Errorf("storage sink requires a non-empty chain_uid from the active chain profile")
+	}
+	if cidChainUID := strings.TrimSpace(cid.ChainUID); cidChainUID != "" && cidChainUID != chainUID {
+		return nil, fmt.Errorf("storage sink chain_uid mismatch: runtime=%q checkpoint=%q", chainUID, cidChainUID)
+	}
 	scfg := storage.SinkConfig{
 		Name: rt.SinkType, ChainSlug: rt.NetworkLabel,
 		CheckpointID: cid, DLQTopic: rt.Topics.DLQ,
-		Logger: log,
+		ChainUID: chainUID,
+		Logger:   log,
 		// Uptime Kuma push monitor heartbeat (fire-and-forget after flush).
 		KumaPushURL: strings.TrimSpace(os.Getenv("KUMA_PUSH_URL")),
 	}

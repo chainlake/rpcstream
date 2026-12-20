@@ -627,6 +627,7 @@ type Sink struct {
 	spool              *spoolStore
 	pendingSpoolFiles  []string
 	omitChainPartition bool
+	chainUID           string
 	watermark          func() *int64
 	// flushMu serializes timer/size/shutdown flushes so two goroutines never
 	// submit the same buffer twice.
@@ -701,6 +702,9 @@ type SinkConfig struct {
 	// OmitChainPartition drops the chain=<slug>/ level from Hive object keys.
 	// Network-scoped Databricks volumes already encode the chain/network.
 	OmitChainPartition bool
+	// ChainUID is the stable V3 chain identity injected into every business
+	// Parquet row as chain_uid. When empty, CheckpointID.ChainUID is used.
+	ChainUID string
 	// KumaPushURL mirrors Python's KUMA_PUSH_URL (push monitor heartbeat).
 	KumaPushURL string
 }
@@ -747,6 +751,10 @@ func NewSink(cfg SinkConfig) *Sink {
 	if journalPath == "" && cfg.Checkpoint != nil {
 		journalPath = cfg.Checkpoint.Path() + ".journal"
 	}
+	chainUID := strings.TrimSpace(cfg.ChainUID)
+	if chainUID == "" {
+		chainUID = strings.TrimSpace(cfg.CheckpointID.ChainUID)
+	}
 	s := &Sink{
 		name: cfg.Name, uploader: cfg.Uploader, chainSlug: cfg.ChainSlug,
 		prefix: cfg.Prefix, buffers: map[string]*entityBuffer{},
@@ -759,6 +767,7 @@ func NewSink(cfg SinkConfig) *Sink {
 		flushOnShutdown: cfg.FlushOnShutdown, journalPath: journalPath,
 		spoolDir:            cfg.SpoolDir,
 		omitChainPartition:  cfg.OmitChainPartition,
+		chainUID:            chainUID,
 		maxBufferConfigured: maxBufferConfigured,
 		lastCheckpoint:      -1,
 		retryCh:             make(chan struct{}, 1),
@@ -824,6 +833,26 @@ func (s *Sink) Send(ctx context.Context, topic string, rows []map[string]any) (s
 // Topics maps topic->entity for Send(); set once at wiring.
 func (s *Sink) SetTopics(topicToEntity map[string]string) { s.topicToEntity = topicToEntity }
 
+// injectBusinessChainUID stamps the active V3 chain identity onto every
+// business entity row at the shared storage boundary, so standard compact
+// buffers, spool Parquet chunks, replay/retry rows and both S3/Databricks sinks
+// all retain the same non-null chain_uid.
+func (s *Sink) injectBusinessChainUID(entity string, rows []map[string]any) error {
+	if !isBusinessEntity(entity) {
+		return nil
+	}
+	if strings.TrimSpace(s.chainUID) == "" {
+		return fmt.Errorf("storage sink: runtime chain_uid is required for business entity %q", entity)
+	}
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		row[chainUIDField] = s.chainUID
+	}
+	return nil
+}
+
 // SetSystemTopics marks checkpoint/state topics as ack-without-store.
 func (s *Sink) SetSystemTopics(checkpointTopic, stateTopic string) {
 	s.checkpointTopic = checkpointTopic
@@ -843,6 +872,9 @@ func (s *Sink) sendEntity(ctx context.Context, topic string, rows []map[string]a
 		if e, ok := s.topicToEntity[topic]; ok {
 			entity = e
 		}
+	}
+	if err := s.injectBusinessChainUID(entity, rows); err != nil {
+		return nil, err
 	}
 	layout, layoutErr := parquetLayoutFor(entity) // unknown entities keep raw fallback
 	if s.spoolEnabled() {

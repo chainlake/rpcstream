@@ -12,6 +12,7 @@ func TestBuildAndIDDeterministic(t *testing.T) {
 	p := dlq.Params{
 		Chain: "bsc", Network: "mainnet", Pipeline: "p", Entity: "log",
 		Cursor: ptr(7), Stage: "rpc", ErrorType: "RpcError", ErrorMessage: "boom",
+		FirstSeenAt: ptr(1_000), LastAttemptAt: ptr(1_000), IngestTs: ptr(1_000),
 	}
 	a := dlq.Build(p)
 	b := dlq.Build(p)
