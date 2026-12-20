@@ -23,6 +23,7 @@ import (
 	"github.com/chainlake/rpcstream/internal/rpc"
 	"github.com/chainlake/rpcstream/internal/runner"
 	"github.com/chainlake/rpcstream/internal/sink"
+	"github.com/chainlake/rpcstream/internal/storage"
 	"github.com/chainlake/rpcstream/internal/tracker"
 	"github.com/chainlake/rpcstream/internal/watermark"
 )
@@ -309,7 +310,7 @@ func runRealtime(rt *config.RuntimeConfig, log logIface) error {
 		"watermark", resumeVal(cur))
 	// Final flush on shutdown (storage tail + atomic publish + checkpoint row).
 	log.Info("shutdown.flush_start", "watermark", resumeVal(cur))
-	fctx, fcancel := context.WithTimeout(context.Background(), 180*time.Second)
+	fctx, fcancel := context.WithTimeout(context.Background(), storage.UploadTimeout())
 	if err := w.runner.FlushCheckpoint(fctx, rt.Topics.Checkpoint, "running"); err != nil {
 		log.Warn("realtime.checkpoint_flush_failed", "error", err.Error())
 	}
@@ -529,7 +530,7 @@ func runBackfillRange(ctx context.Context, rt *config.RuntimeConfig, sched *rpc.
 	if interrupted {
 		status = "running"
 	}
-	fctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	fctx, cancel := context.WithTimeout(context.Background(), storage.UploadTimeout())
 	defer cancel()
 	if err := r.FlushCheckpoint(fctx, rt.Topics.Checkpoint, status); err != nil {
 		lc.Fail(err.Error())

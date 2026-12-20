@@ -150,6 +150,9 @@ services:
     image: ${RPCSTREAM_IMAGE:-rpcstream:latest}
     build: .
     container_name: rpcstream
+    # Allow large micro-batch uploads (for example BSC 1GiB spool / ~2GB output
+    # on a slow uplink) to finish during graceful shutdown before SIGKILL.
+    stop_grace_period: 2h30m
     # Distroless image defaults to nonroot (65532); pin it explicitly so the
     # checkpoint file written into rpcstream-data stays owned by that UID.
     user: "65532:65532"
@@ -186,6 +189,8 @@ services:
       # S3-compatible endpoint. Defaults to the compose-local seaweed service.
       S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweed:8333}
       HEALTH_PORT: ${HEALTH_PORT:-8080}
+      # Flush/upload/shutdown timeout (default 1h; must not abort large uploads).
+      RPCSTREAM_UPLOAD_TIMEOUT: ${RPCSTREAM_UPLOAD_TIMEOUT:-1h}
       # Push monitor for Kuma: set to the Push URL from Kuma UI
       # (Monitor Type: Push -> Copy Push URL). When set, every successful
       # flush does a fire-and-forget GET to this URL with block range in msg.

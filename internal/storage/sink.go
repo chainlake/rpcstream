@@ -292,13 +292,28 @@ type DatabricksUploader struct {
 	stagingDir string // local directory for temporary Parquet files
 }
 
+const defaultUploadTimeout = time.Hour
+
+// UploadTimeout bounds a storage flush/upload phase (including Databricks HTTP
+// requests and shutdown flush). It defaults to 1h so large Parquet objects on a
+// slow uplink are not aborted mid-upload; override with
+// RPCSTREAM_UPLOAD_TIMEOUT using a Go duration string (for example 2h).
+func UploadTimeout() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("RPCSTREAM_UPLOAD_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultUploadTimeout
+}
+
 func NewDatabricksUploader(host, token, catalog, schema, volume, prefix string) *DatabricksUploader {
 	base := "/Volumes/" + catalog + "/" + schema + "/" + volume
 	if prefix != "" {
 		base += "/" + strings.Trim(prefix, "/")
 	}
 	return &DatabricksUploader{
-		http:       &http.Client{Timeout: 600 * time.Second},
+		http:       &http.Client{Timeout: UploadTimeout()},
 		host:       strings.TrimRight(host, "/"),
 		token:      token,
 		baseDir:    base,
@@ -819,7 +834,7 @@ func (s *Sink) Close() error {
 	if !s.flushOnShutdown {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), UploadTimeout())
 	defer cancel()
 	return s.FlushAll(ctx)
 }
@@ -1914,14 +1929,9 @@ func (s *Sink) flushLoop(ctx context.Context) {
 	attempt := func() {
 		// Background timeout so a periodic/retry commit is not aborted
 		// mid-upload when the process receives SIGTERM; Close() also performs
-		// the final flush explicitly.
-		timeout := 120 * time.Second
-		if s.spoolEnabled() {
-			// Spool batches can contain up to ~1GB of encoded Parquet across
-			// entities; allow enough time for streamed uploads.
-			timeout = 600 * time.Second
-		}
-		fctx, cancel := context.WithTimeout(context.Background(), timeout)
+		// the final flush explicitly. Large batches (for example BSC 1GiB
+		// spool / ~2GB output) over a 30Mbps uplink need far more than 180s.
+		fctx, cancel := context.WithTimeout(context.Background(), UploadTimeout())
 		err := s.FlushAll(fctx)
 		cancel()
 		if err != nil {

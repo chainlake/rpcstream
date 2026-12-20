@@ -413,3 +413,19 @@ row + maintenance loop final flush) and is unaffected by the Parquet stale-stage
 - Monitor logs: `storage.journal_recovered`, `storage.journal_discarded`,
   `storage.checkpoint_mirror_failed`, `storage.flush_failed`, `storage.size_flush_failed`.
 - The Kafka sink is unchanged and still uses its own Kafka micro-batch / EOS path.
+
+### Upload timeouts and graceful shutdown
+
+- `RPCSTREAM_UPLOAD_TIMEOUT` (Go duration, default `1h`) bounds each storage
+  flush/upload phase: periodic async flushes, retry flushes, `Sink.Close()`,
+  realtime/backfill shutdown flushes, and Databricks HTTP requests.
+  `UploadTimeout()` is shared by all these paths so a large batch (for example
+  BSC 1GiB spool / ~2GB output on a 30Mbps uplink) is not aborted after 180s
+  or 600s mid-upload.
+- Docker containers should set `stop_grace_period` longer than this budget
+  (the reference compose file uses `2h30m` for `rpcstream`; the BSC service in
+  the VPS override uses the same) so SIGTERM does not turn into SIGKILL before
+  the shutdown flush finishes.
+- Retry after a failed upload still uses the staging/journal protocol; the
+  timeout only bounds a single attempt and can be raised via env without
+  changing code (for example `RPCSTREAM_UPLOAD_TIMEOUT=2h`).
